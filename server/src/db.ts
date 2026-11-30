@@ -11,7 +11,12 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT,
   apple_sub     TEXT UNIQUE,
   display_name  TEXT,
-  created_at    INTEGER NOT NULL
+  created_at    INTEGER NOT NULL,
+  -- 被管理员封禁的时刻；没被封禁时为空
+  disabled_at   INTEGER,
+  -- 管理员给这个用户单独设置的每日额度（秒）；为空表示沿用全局默认值
+  daily_limit_seconds INTEGER,
+  is_admin      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
@@ -45,6 +50,7 @@ CREATE TABLE IF NOT EXISTS usage (
   seconds INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, day)
 );
+CREATE INDEX IF NOT EXISTS usage_day ON usage(day);
 
 -- 直连路线签发的短期令牌；客户端在会话结束后回报时长
 CREATE TABLE IF NOT EXISTS mints (
@@ -57,9 +63,20 @@ CREATE TABLE IF NOT EXISTS mints (
 
 /** 给旧版本建的库补上后来新增的列。 */
 function migrate(db: DB): void {
-  const columns = db.prepare('PRAGMA table_info(refresh_tokens)').all() as { name: string }[];
-  if (!columns.some((column) => column.name === 'replaced_at')) {
-    db.exec('ALTER TABLE refresh_tokens ADD COLUMN replaced_at INTEGER');
+  addMissingColumns(db, 'refresh_tokens', { replaced_at: 'INTEGER' });
+  addMissingColumns(db, 'users', {
+    disabled_at: 'INTEGER',
+    daily_limit_seconds: 'INTEGER',
+    is_admin: 'INTEGER NOT NULL DEFAULT 0',
+  });
+}
+
+function addMissingColumns(db: DB, table: string, columns: Record<string, string>): void {
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((column) => column.name),
+  );
+  for (const [name, definition] of Object.entries(columns)) {
+    if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }
 }
 

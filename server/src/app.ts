@@ -3,6 +3,7 @@ import websocket from '@fastify/websocket';
 import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
+import { registerAdminRoutes } from './admin/routes.ts';
 import { createAppleVerifier } from './auth/apple.ts';
 import type { AppleVerifier } from './auth/apple.ts';
 import { registerAuthRoutes } from './auth/routes.ts';
@@ -76,6 +77,7 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   registerAuthRoutes(app, ctx);
   registerClientSecretRoutes(app, ctx);
   registerRelayRoute(app, ctx);
+  registerAdminRoutes(app, ctx);
 
   return app;
 }

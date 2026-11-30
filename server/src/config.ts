@@ -68,6 +68,11 @@ function proxyHops(value: string | undefined): number {
   return Math.max(0, int(value, 0));
 }
 
+/** 数据库文件的位置。单独拿出来是因为命令行工具只需要它，不需要其余那些必填项。 */
+export function databasePath(source: Record<string, string | undefined> = process.env): string {
+  return nonEmpty(source.DATABASE_PATH) ?? './data/yisheng.db';
+}
+
 export function loadConfig(source: Record<string, string | undefined> = process.env): Config {
   const rawEnv = source.NODE_ENV;
   const env: Config['env'] =
@@ -97,7 +102,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     port: int(source.PORT, 8787),
     host: nonEmpty(source.HOST) ?? '0.0.0.0',
     trustProxy: proxyHops(source.TRUST_PROXY),
-    databasePath: nonEmpty(source.DATABASE_PATH) ?? './data/yisheng.db',
+    databasePath: databasePath(source),
 
     jwtSecret,
     accessTtlSeconds: int(source.ACCESS_TTL_SECONDS, 15 * 60),

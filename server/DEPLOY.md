@@ -223,6 +223,28 @@ docker logs yisheng 2>&1 | grep -A8 发送重置邮件失败
 - **iOS**：[app/project.yml](../app/project.yml) 里 Release 的 `API_BASE_URL`，改完执行 `xcodegen generate` 再打包。
 - **安卓**：[android/app/build.gradle.kts](../android/app/build.gradle.kts) 里 release 的 `API_BASE_URL`。
 
+## 第 10 步：设置管理员
+
+管理后台在 `https://api.yourdomain.com/admin`，可以看用量、封禁或删除用户、给某个人单独调每日额度。
+
+谁是管理员只能在服务器上指定。先在 App 里用你的邮箱注册好账号，然后【服务器】执行：
+
+```bash
+docker exec yisheng node src/admin/cli.ts grant 你的邮箱
+```
+
+看到“现在是管理员了”就可以去登录了，不用重启。取消管理员、列出所有管理员：
+
+```bash
+docker exec yisheng node src/admin/cli.ts revoke 你的邮箱
+```
+
+```bash
+docker exec yisheng node src/admin/cli.ts list
+```
+
+管理员账号的密码就是后台的钥匙，请用一个足够长、不在别处用的密码。
+
 ## 日常维护
 
 都在 **【服务器】** 的 `/opt/yisheng` 里执行。
@@ -294,7 +316,8 @@ docker run -d --name yisheng --restart unless-stopped -p 127.0.0.1:8787:8787 -v 
 | 改了 `.env` 不生效 | 只重启了容器 | 要 `docker rm -f` 后重新 `docker run` |
 | 收不到验证码 | SMTP 账号密码不对、没做 URL 编码、发件人不被允许 | 第 8 步的查日志命令 |
 | App 能登录但传译连不上 | 服务器连不上 OpenAI（地区不支持）、密钥无效或余额不足 | `docker logs yisheng` 看上游返回的错误 |
-| 提示额度用完 | 到了个人或全站的每日上限 | 第二天自动恢复，或调大上限后重建容器 |
+| 提示额度用完 | 到了个人或全站的每日上限 | 第二天自动恢复；只是某个人不够用，在管理后台给他单独调额度；全站上限要改 `.env` 后重建容器 |
+| 管理后台提示“此账号没有管理员权限” | 这个账号还没被设为管理员 | 执行第 10 步的 `grant` 命令 |
 
 ## 这份教程验证到什么程度
 
@@ -304,6 +327,7 @@ docker run -d --name yisheng --restart unless-stopped -p 127.0.0.1:8787:8787 -v 
 - 第 7 步的 Caddy 配置：经 HTTPS 访问、带邀请码注册、限流不受伪造来源地址影响、中转 WebSocket 的完整一轮传译（上游用的是模拟的 OpenAI）。
 - 改配置和更新版本时“删容器、重新启动”后数据保留。
 - 备份和恢复：恢复后旧账号还在，备份之后才注册的账号不在，并且能继续写入。
+- 第 10 步：在镜像里执行 `grant` 后，同一个登录令牌立刻就能访问管理接口；管理页面的三个文件都在镜像里。
 
 没有验证过的部分，第一次部署时请留意：
 

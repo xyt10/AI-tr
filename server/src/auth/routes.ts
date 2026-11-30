@@ -41,6 +41,7 @@ interface UserRow {
   apple_sub: string | null;
   display_name: string | null;
   created_at: number;
+  disabled_at: number | null;
 }
 
 function publicUser(row: UserRow) {
@@ -92,6 +93,11 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
   }
 
   async function session(user: UserRow) {
+    // 所有登录方式（密码、Apple、重置密码）最后都走这里，被封禁的账号一律拿不到令牌。
+    // 走到这一步的人已经证明了身份，所以可以明说原因。
+    if (user.disabled_at !== null) {
+      throw new HttpError(403, 'account_disabled', '账号已被停用，如有疑问请联系管理员');
+    }
     return { user: publicUser(user), ...(await tokens.issuePair(user.id)) };
   }
 
@@ -233,7 +239,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
       user: publicUser(userById.get(userId) as unknown as UserRow),
       usage: {
         usedSeconds: ctx.usage.usedSeconds(userId),
-        limitSeconds: ctx.usage.limitSeconds,
+        limitSeconds: ctx.usage.limitSeconds(userId),
       },
     };
   });
