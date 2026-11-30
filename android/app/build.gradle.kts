@@ -15,16 +15,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "API_BASE_URL", "\"https://trans.mkrke.uk\"")
     }
 
     buildTypes {
-        debug {
-            // 模拟器里 10.0.2.2 就是运行模拟器的这台电脑。
-            buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:8787\"")
-        }
         release {
-            // 改这里：你部署的后端地址。正式版的地址在打包时固定，App 里不能修改。
-            buildConfigField("String", "API_BASE_URL", "\"https://your-server.example.com\"")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

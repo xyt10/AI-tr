@@ -43,13 +43,7 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         # Apple 登录按钮。开启步骤见 README「开启 Apple 登录」。
         APPLE_SIGN_IN_ENABLED: "NO"
-      configs:
-        Debug:
-          # 模拟器里 localhost 就是这台 Mac。
-          API_BASE_URL: "http://localhost:8787"
-        Release:
-          # 改这里：你部署的后端地址，必须是 https。
-          API_BASE_URL: "https://your-server.example.com"
+        API_BASE_URL: "https://trans.mkrke.uk"
 
     # 开启 Apple 登录时取消下面四行的注释（需要付费开发者账号）。
     # entitlements:
