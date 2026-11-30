@@ -1,0 +1,24 @@
+.DS_Store
+
+# 后端
+server/node_modules/
+server/.env
+server/data/
+server/scripts/*.wav
+server/scripts/*.aiff
+
+# iOS
+app/Yisheng.xcodeproj/
+app/Yisheng/Resources/Info.plist
+app/Packages/TranslateKit/.build/
+app/Packages/TranslateKit/.swiftpm/
+DerivedData/
+xcuserdata/
+
+# 安卓
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+android/.idea/

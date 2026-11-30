@@ -1,0 +1,296 @@
+package com.example.yisheng.session
+
+import android.content.Context
+import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.example.yisheng.AppModel
+import com.example.yisheng.audio.AudioFailure
+import com.example.yisheng.core.OutputLanguage
+import com.example.yisheng.core.Pcm16
+import com.example.yisheng.data.SessionMode
+import com.example.yisheng.data.SessionRecord
+import com.example.yisheng.ui.ErrorText
+import com.example.yisheng.ui.UiText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * 对话模式：两个人轮流说话，各有一条翻译通道。
+ *
+ * 谁点了自己的麦克风按钮，录音就只送进“译成对方语言”的那条通道。
+ * 这样外放的译音不会被另一条通道听到再翻回去，没人说话时也不产生费用。
+ * 只在主线程上使用。
+ */
+class ConversationModel(private val app: AppModel, context: Context) {
+    enum class Side {
+        ME, THEM;
+
+        val other: Side get() = if (this == ME) THEM else ME
+    }
+
+    data class Turn(
+        val id: String,
+        val speaker: Side,
+        val source: String = "",
+        val translation: String = "",
+    )
+
+    enum class Phase { PREPARING, READY, ENDING, ENDED, MICROPHONE_DENIED }
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    var phase by mutableStateOf(Phase.PREPARING)
+        private set
+    var turns by mutableStateOf<List<Turn>>(emptyList())
+        private set
+
+    /** 当前正在说话的一方。 */
+    var activeSide by mutableStateOf<Side?>(null)
+        private set
+    var errorMessage by mutableStateOf<UiText?>(null)
+        private set
+    var level by mutableFloatStateOf(0f)
+        private set
+
+    val myLanguage: OutputLanguage = app.settings.myLanguage
+    val theirLanguage: OutputLanguage = app.settings.theirLanguage
+    val audio = SessionAudio(appContext, app.settings)
+
+    /** 以说话人为键：我说话时用的通道把内容译成对方的语言，反之亦然。 */
+    private val channels: Map<Side, TranslationChannel> = mapOf(
+        Side.ME to channel(theirLanguage),
+        Side.THEM to channel(myLanguage),
+    )
+
+    /** 录音线程当前应该把录音交给哪条通道。 */
+    @Volatile
+    private var router: TranslationChannel? = null
+
+    private val startedAtWallClock = System.currentTimeMillis()
+    private val startedAt = SystemClock.elapsedRealtime()
+    private var levelDecay: Job? = null
+
+    /** 正在进行的这一轮发言，以及说话期间先攒着的译音。 */
+    private var activeTurnId: String? = null
+    private val heldAudio = mutableListOf<ByteArray>()
+    private var recordSaved = false
+
+    init {
+        audio.pipeline.playbackEnabled = app.settings.playVoice
+        wire()
+    }
+
+    private fun channel(language: OutputLanguage) =
+        TranslationChannel(language, app.connector, app.api, scope) { app.settings.routePreference }
+
+    /** 某一方看得懂的语言。 */
+    fun language(side: Side): OutputLanguage = if (side == Side.ME) myLanguage else theirLanguage
+
+    // region 控制
+
+    /** 页面拿到麦克风权限的结果后调用。 */
+    fun start(microphoneGranted: Boolean) {
+        if (phase != Phase.PREPARING) return
+        if (!microphoneGranted) {
+            phase = Phase.MICROPHONE_DENIED
+            return
+        }
+        try {
+            startAudio()
+        } catch (failure: AudioFailure) {
+            errorMessage = ErrorText.of(failure)
+        }
+        phase = Phase.READY
+    }
+
+    /** 点击某一方的麦克风：开始说 / 说完了。 */
+    fun toggle(side: Side) {
+        if (phase != Phase.READY) return
+        if (activeSide == side) {
+            deactivate()
+            return
+        }
+        deactivate()
+
+        if (!audio.pipeline.isRunning) {
+            try {
+                startAudio()
+            } catch (failure: AudioFailure) {
+                errorMessage = ErrorText.of(failure)
+                return
+            }
+        }
+
+        errorMessage = null
+        // 开口时打断还没播完的上一段译音，免得被麦克风录进去。
+        heldAudio.clear()
+        audio.pipeline.stopPlayback()
+
+        val turn = Turn(UUID.randomUUID().toString(), side)
+        turns = turns + turn
+        activeSide = side
+        activeTurnId = turn.id
+
+        val channel = channels.getValue(side)
+        channel.start(turn.id)
+        router = channel
+        audio.pipeline.captureEnabled = true
+    }
+
+    suspend fun end() {
+        if (phase == Phase.ENDING || phase == Phase.ENDED) return
+        deactivate()
+        phase = Phase.ENDING
+        channels.values.forEach { it.stopAndWait() }
+        release()
+        saveRecord()
+        phase = Phase.ENDED
+    }
+
+    /** 页面被销毁而没有走正常的结束流程时调用：立刻释放麦克风，并把已有的对话存进历史。 */
+    fun dispose() {
+        if (phase != Phase.ENDED) {
+            channels.values.forEach { it.stop() }
+            release()
+            saveRecord()
+        }
+        scope.cancel()
+    }
+
+    private fun release() {
+        audio.shutdown()
+        SessionService.stop(appContext)
+        levelDecay?.cancel()
+        level = 0f
+    }
+
+    // endregion
+
+    // region 内部
+
+    private fun deactivate() {
+        val side = activeSide ?: return
+        audio.pipeline.captureEnabled = false
+        router = null
+        channels[side]?.stop()
+        activeSide = null
+        activeTurnId = null
+        level = 0f
+
+        // 说完了：把说话期间攒下的译音放给对方听，后续到达的部分会接着播。
+        heldAudio.forEach(audio.pipeline::play)
+        heldAudio.clear()
+    }
+
+    private fun startAudio() {
+        audio.pipeline.captureEnabled = activeSide != null
+        audio.start()
+        SessionService.start(appContext)
+    }
+
+    private fun wire() {
+        audio.shouldRun = { phase == Phase.READY }
+        audio.onRestartFailed = { failure ->
+            deactivate()
+            errorMessage = ErrorText.of(failure)
+        }
+        // 这个回调跑在录音线程上：只做线程安全的事，界面状态切回主线程再改。
+        audio.pipeline.onChunk = { pcm ->
+            router?.sendAudio(pcm)
+            val rms = Pcm16.level(pcm)
+            scope.launch { bump(rms) }
+        }
+        audio.pipeline.onInterruption = { began ->
+            // 来电时停止当前发言；打断结束后由用户再点一次麦克风继续。
+            if (began) {
+                deactivate()
+                audio.stop()
+            }
+        }
+
+        for ((side, channel) in channels) {
+            channel.onStatus = { status ->
+                if (status is TranslationChannel.Status.Failed) {
+                    if (activeSide == side) deactivate()
+                    errorMessage = ErrorText.of(status.failure)
+                }
+            }
+            channel.onEvent = ::handle
+        }
+    }
+
+    private fun handle(event: TranslationChannel.Event) {
+        when (event) {
+            is TranslationChannel.Event.Source -> update(event.tag) { it.copy(source = it.source + event.delta) }
+            is TranslationChannel.Event.Translated ->
+                update(event.tag) { it.copy(translation = it.translation + event.delta) }
+            is TranslationChannel.Event.Audio -> {
+                // 字幕实时显示，译音等说话人说完再播：面对面时边说边放会互相干扰。
+                if (activeSide == null) {
+                    audio.pipeline.play(event.pcm)
+                } else if (event.tag == activeTurnId) {
+                    heldAudio.add(event.pcm)
+                }
+                // 其余情况是上一轮迟到的译音，而新的一轮已经开始：丢弃。
+            }
+            is TranslationChannel.Event.Finished -> {
+                update(event.tag) { it.copy(source = it.source.trim(), translation = it.translation.trim()) }
+                // 点了麦克风却什么都没说：不留空白气泡。
+                turns = turns.filterNot { it.id == event.tag && it.source.isEmpty() && it.translation.isEmpty() }
+            }
+        }
+    }
+
+    private fun update(id: String, change: (Turn) -> Turn) {
+        val index = turns.indexOfLast { it.id == id }
+        if (index < 0) return
+        turns = turns.toMutableList().also { it[index] = change(it[index]) }
+    }
+
+    private fun bump(rms: Float) {
+        if (activeSide == null) return
+        level = maxOf(level * 0.6f, minOf(1f, rms * 6f))
+
+        levelDecay?.cancel()
+        levelDecay = scope.launch {
+            delay(350)
+            level = 0f
+        }
+    }
+
+    private fun saveRecord() {
+        val saved = turns
+            .filter { it.source.isNotEmpty() || it.translation.isNotEmpty() }
+            .map { turn ->
+                SessionRecord.Turn(
+                    speaker = if (turn.speaker == Side.ME) SessionRecord.Speaker.ME else SessionRecord.Speaker.THEM,
+                    source = turn.source,
+                    translation = turn.translation,
+                    language = language(turn.speaker.other),
+                )
+            }
+        // 正常结束和页面被销毁都会走到这里，只存一次。
+        if (saved.isEmpty() || recordSaved) return
+        recordSaved = true
+        app.history.add(
+            SessionRecord(
+                startedAt = startedAtWallClock,
+                durationSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0,
+                mode = SessionMode.CONVERSATION,
+                turns = saved,
+            )
+        )
+    }
+
+    // endregion
+}

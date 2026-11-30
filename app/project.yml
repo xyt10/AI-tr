@@ -1,0 +1,80 @@
+# XcodeGen 工程描述。生成 Xcode 工程：
+#   brew install xcodegen
+#   cd app && xcodegen generate && open Yisheng.xcodeproj
+#
+# 上线前需要改的三处都标了「改这里」。
+
+name: Yisheng
+
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+
+packages:
+  TranslateKit:
+    path: Packages/TranslateKit
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # 改这里：真机运行和上架需要填你的 Apple 开发者 Team ID（模拟器运行可留空）。
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  Yisheng:
+    type: application
+    platform: iOS
+    sources:
+      - path: Yisheng
+    dependencies:
+      - package: TranslateKit
+
+    settings:
+      base:
+        # 改这里：换成你自己的 Bundle ID，并与服务器 .env 里的 APPLE_BUNDLE_ID 保持一致。
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.yisheng
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # Apple 登录按钮。开启步骤见 README「开启 Apple 登录」。
+        APPLE_SIGN_IN_ENABLED: "NO"
+      configs:
+        Debug:
+          # 模拟器里 localhost 就是这台 Mac。
+          API_BASE_URL: "http://localhost:8787"
+        Release:
+          # 改这里：你部署的后端地址，必须是 https。
+          API_BASE_URL: "https://your-server.example.com"
+
+    # 开启 Apple 登录时取消下面四行的注释（需要付费开发者账号）。
+    # entitlements:
+    #   path: Yisheng/Resources/Yisheng.entitlements
+    #   properties:
+    #     com.apple.developer.applesignin: [Default]
+
+    info:
+      path: Yisheng/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: 译声
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: Canvas
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSMicrophoneUsageDescription: 译声需要使用麦克风来听取讲话内容并实时翻译。
+        # 锁屏或切到后台后继续传译。
+        UIBackgroundModes:
+          - audio
+        # 只放行本机/局域网的明文 HTTP（开发用）；公网地址仍然强制 HTTPS。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        # 只使用系统提供的标准加密（HTTPS），无需出口合规申报。
+        ITSAppUsesNonExemptEncryption: false
+        APIBaseURL: $(API_BASE_URL)
+        AppleSignInEnabled: $(APPLE_SIGN_IN_ENABLED)
