@@ -373,6 +373,20 @@ class AudioPipeline(context: Context) {
         @Volatile
         private var generation = 0
 
+        /**
+         * 本轮（上次 [flush] 以来）写进系统的帧数。和 [generation] 一起由 [lock] 保护：
+         * 冲掉之前写进去、冲掉之后才来记账的那一段不能算数，否则会一直以为还有没播完的。
+         */
+        private val lock = Any()
+        private var framesWritten = 0L
+
+        /** 上次 [flush] 后播放头的位置。按理会清零，但不依赖这一点。 */
+        @Volatile
+        private var headBase = 0L
+
+        /** 最近一次看到还有没播完的音频的时刻（elapsedRealtime 毫秒）。只在主线程上用。 */
+        private var lastBusyAt = 0L
+
         override fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             while (running) {
@@ -384,32 +398,55 @@ class AudioPipeline(context: Context) {
                     val length = minOf(WRITE_SLICE_BYTES, pcm.size - offset)
                     val written = track.write(pcm, offset, length)
                     if (written <= 0) break
+                    synchronized(lock) {
+                        if (taken == generation) framesWritten += written / 2
+                    }
                     offset += written
                 }
             }
         }
 
-        /** 已排队的译音预计播完的时刻（elapsedRealtime 毫秒）。 */
-        @Volatile
-        private var endsAt = 0L
+        /**
+         * 还有没播完的译音：队列里有，或者写进系统的帧数多于播放头走过的帧数。
+         * 按实际播放进度判断，不按入队时间估算：系统缓冲攒够才开始播、中途断流，估算都会偏早。
+         * 播放头到头之后再多算 [PLAYBACK_TAIL_MS]，留给硬件输出的延迟。
+         */
+        val isPlaying: Boolean
+            get() {
+                val now = SystemClock.elapsedRealtime()
+                if (queue.isNotEmpty() || unplayedFrames() > 0) lastBusyAt = now
+                return now - lastBusyAt < PLAYBACK_TAIL_MS
+            }
 
-        val isPlaying: Boolean get() = endsAt + PLAYBACK_LATENCY_MS > SystemClock.elapsedRealtime()
+        private fun unplayedFrames(): Long {
+            val written = synchronized(lock) { framesWritten }
+            val played = (head() ?: return 0) - headBase
+            return written - played
+        }
+
+        /** 播放头：32 位无符号帧数，按 24kHz 要两天多才回绕一次。 */
+        private fun head(): Long? =
+            runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrNull()
 
         fun enqueue(pcm: ByteArray) {
-            val now = SystemClock.elapsedRealtime()
-            endsAt = maxOf(endsAt, now) + pcm.size / 2 * 1000L / Pcm16.SAMPLE_RATE
             queue.offer(pcm)
+            lastBusyAt = SystemClock.elapsedRealtime()
         }
 
         fun flush() {
-            endsAt = 0L
-            generation += 1
-            queue.clear()
+            synchronized(lock) {
+                // 先清队列再换代：播放线程换代之后取到的只能是之后新排的音频。
+                queue.clear()
+                generation += 1
+                framesWritten = 0
+            }
+            lastBusyAt = 0L
             runCatching {
                 track.pause()
                 track.flush()
                 track.play()
             }
+            headBase = head() ?: 0
         }
 
         fun shutdown() {
@@ -426,7 +463,7 @@ class AudioPipeline(context: Context) {
         /** 20ms 的 24kHz PCM16。 */
         const val WRITE_SLICE_BYTES = Pcm16.SAMPLE_RATE / 50 * 2
 
-        /** 写进系统之后到真正放完还要多久：AudioTrack 的缓冲约半秒，再留一点余量。 */
-        const val PLAYBACK_LATENCY_MS = 600L
+        /** 播放头走完之后，声音从扬声器出来还要一点时间。 */
+        const val PLAYBACK_TAIL_MS = 300L
     }
 }

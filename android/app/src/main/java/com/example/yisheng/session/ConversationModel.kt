@@ -98,8 +98,11 @@ class ConversationModel(private val app: AppModel, context: Context) {
     private val heldAudio = mutableListOf<ByteArray>()
     private var recordSaved = false
 
-    /** 译文还在陆续到达的那几轮：它们的译音可能还没到，排队开麦时要等。 */
-    private val liveTurnIds = mutableSetOf<String>()
+    /** 还没收尾的那几轮：谁说的，以及最近一次有动静（开口、说完、收到原文/译文/译音）的时刻。 */
+    private class LiveTurn(val side: Side, var lastActivity: Long)
+
+    private val liveTurns = mutableMapOf<String, LiveTurn>()
+    private val statuses = mutableMapOf<Side, TranslationChannel.Status>()
     private var waiting: Job? = null
 
     init {
@@ -162,7 +165,26 @@ class ConversationModel(private val app: AppModel, context: Context) {
     private fun mustWait(): Boolean {
         val pipeline = audio.pipeline
         if (audio.outputIsPrivate || !pipeline.playbackEnabled || !pipeline.isRunning) return false
-        return liveTurnIds.isNotEmpty() || pipeline.isPlaying
+        return pipeline.isPlaying || awaitingVoice()
+    }
+
+    /**
+     * 还可能有译音要来：所在通道正在第一次连接，或者连着且最近还有动静。
+     * 不看“这一轮有没有收尾”：服务端收尾要等宽限期，断线重试更久，那时等下去也等不来声音。
+     */
+    private fun awaitingVoice(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        return liveTurns.values.any { turn ->
+            when (statuses[turn.side]) {
+                TranslationChannel.Status.Connecting -> true
+                is TranslationChannel.Status.Live -> now - turn.lastActivity < QUIET_MILLIS
+                else -> false
+            }
+        }
+    }
+
+    private fun touch(id: String?) {
+        liveTurns[id ?: return]?.lastActivity = SystemClock.elapsedRealtime()
     }
 
     private fun queue(side: Side) {
@@ -201,7 +223,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
 
         val turn = Turn(UUID.randomUUID().toString(), side)
         turns = turns + turn
-        liveTurnIds += turn.id
+        liveTurns[turn.id] = LiveTurn(side, SystemClock.elapsedRealtime())
         activeSide = side
         activeTurnId = turn.id
         speakingSince = SystemClock.elapsedRealtime()
@@ -257,6 +279,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
 
     private fun deactivate() {
         val side = activeSide ?: return
+        touch(activeTurnId)
         audio.pipeline.captureEnabled = false
         router = null
         channels[side]?.stop()
@@ -301,6 +324,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
 
         for ((side, channel) in channels) {
             channel.onStatus = { status ->
+                statuses[side] = status
                 if (status is TranslationChannel.Status.Failed) {
                     if (activeSide == side) deactivate()
                     errorMessage = ErrorText.of(status.failure)
@@ -311,6 +335,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
     }
 
     private fun handle(event: TranslationChannel.Event) {
+        touch(event.tag)
         when (event) {
             is TranslationChannel.Event.Source -> update(event.tag) { it.copy(source = it.source + event.delta) }
             is TranslationChannel.Event.Translated ->
@@ -325,7 +350,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
                 // 其余情况是外放时有人跳过排队、新的一轮已经开始：上一轮迟到的译音只能丢弃。
             }
             is TranslationChannel.Event.Finished -> {
-                liveTurnIds -= event.tag
+                liveTurns -= event.tag
                 update(event.tag) { it.copy(source = it.source.trim(), translation = it.translation.trim()) }
                 // 点了麦克风却什么都没说：不留空白气泡。
                 turns = turns.filterNot { it.id == event.tag && it.source.isEmpty() && it.translation.isEmpty() }
@@ -380,5 +405,8 @@ class ConversationModel(private val app: AppModel, context: Context) {
         /** 排队最多等这么久：译音再长也不能让人一直干等。 */
         const val MAX_WAIT_MILLIS = 10_000L
         const val WAIT_POLL_MILLIS = 100L
+
+        /** 连着的通道这么久没有新的原文、译文或译音，就当这一轮的译音不会再来了。 */
+        const val QUIET_MILLIS = 2_000L
     }
 }

@@ -72,8 +72,12 @@ final class ConversationModel {
     @ObservationIgnored private var heldAudio: [Data] = []
     /// 排队开麦的等待任务。
     @ObservationIgnored private var waiting: Task<Void, Never>?
+    /// 还没收尾的那几轮：谁说的，以及最近一次有动静（开口、说完、收到原文/译文/译音）的时刻。
+    @ObservationIgnored private var liveTurns: [UUID: (side: Side, lastActivity: ContinuousClock.Instant)] = [:]
     /// 排队最多等这么久：译音再长也不能让人一直干等。
     private static let maxWait: Duration = .seconds(10)
+    /// 连着的通道这么久没有新的原文、译文或译音，就当这一轮的译音不会再来了。
+    private static let quietPeriod: Duration = .seconds(2)
     /// 这次启动录放音时是否开了回声消除。
     @ObservationIgnored private var voiceProcessing = false
 
@@ -147,7 +151,25 @@ final class ConversationModel {
     /// 要么译音会被麦克风录进去。戴耳机时译音只有自己听得到，不用等。
     private var mustWait: Bool {
         guard !AudioSessionManager.outputIsPrivate, audio.playbackEnabled, audio.isRunning else { return false }
-        return turns.contains(where: \.isLive) || audio.isPlaying
+        return audio.isPlaying || awaitingVoice
+    }
+
+    /// 还可能有译音要来：所在通道正在第一次连接，或者连着且最近还有动静。
+    /// 不看“这一轮有没有收尾”：服务端收尾要等宽限期，断线重试更久，那时等下去也等不来声音。
+    private var awaitingVoice: Bool {
+        let now = ContinuousClock.now
+        return liveTurns.values.contains { turn in
+            switch statuses[turn.side] {
+            case .connecting: true
+            case .live: now - turn.lastActivity < ConversationModel.quietPeriod
+            default: false
+            }
+        }
+    }
+
+    private func touch(_ id: UUID?) {
+        guard let id, liveTurns[id] != nil else { return }
+        liveTurns[id]?.lastActivity = .now
     }
 
     private func queue(_ side: Side) {
@@ -187,6 +209,7 @@ final class ConversationModel {
 
         let turn = Turn(id: UUID(), speaker: side)
         turns.append(turn)
+        liveTurns[turn.id] = (side, .now)
         activeSide = side
         activeTurnID = turn.id
         speakingSince = Date()
@@ -247,6 +270,7 @@ final class ConversationModel {
 
     private func deactivate() {
         guard let side = activeSide else { return }
+        touch(activeTurnID)
         audio.captureEnabled = false
         router.withLock { $0 = nil }
         channels[side]?.stop()
@@ -326,6 +350,10 @@ final class ConversationModel {
     }
 
     private func handle(_ event: TranslationChannel.Event) {
+        switch event {
+        case .source(let id, _), .translated(let id, _), .audio(let id, _): touch(id)
+        case .finished(let id): liveTurns[id] = nil
+        }
         switch event {
         case .source(let id, let delta):
             update(id) { $0.source += delta }
