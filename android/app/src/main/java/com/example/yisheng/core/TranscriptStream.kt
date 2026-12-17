@@ -40,6 +40,10 @@ class TranscriptStream(
         lastActivity?.let { if (timeSeconds - it > pauseThresholdSeconds) finishCurrentLine() }
         lastActivity = timeSeconds
 
+        // 上一段以英文句号结尾时先不换行（可能是 3.5 或 Mr. 这样的小数点、缩写），
+        // 等这一段来了再看：以空白开头才说明那是句末。
+        current.lastOrNull()?.let { if (!it.isFinal && delta.first().isWhitespace() && endsWithPeriodBreak(it.text)) finishCurrentLine() }
+
         val last = current.lastOrNull()
         if (last == null || last.isFinal) {
             // 新行不以空白开头。
@@ -72,8 +76,12 @@ class TranscriptStream(
 
         val lastVisible = text.lastOrNull { !it.isWhitespace() }
         if (text.length >= minimumLineLength && lastVisible != null && lastVisible in SENTENCE_ENDERS) {
-            finishCurrentLine()
-            return
+            // 英文句号紧贴在末尾时还看不出是不是句末，留给下一段决定（见 append）。
+            val undecided = lastVisible == '.' && text.last() == '.'
+            if (!undecided && !(lastVisible == '.' && isAbbreviation(text))) {
+                finishCurrentLine()
+                return
+            }
         }
 
         if (text.length <= maximumLineLength) return
@@ -92,7 +100,28 @@ class TranscriptStream(
         }
     }
 
+    /** 以英文句号结尾、够长、而且句号前不是缩写：下一段以空白开头时就该换行。 */
+    private fun endsWithPeriodBreak(text: String): Boolean =
+        text.length >= minimumLineLength && text.last() == '.' && !isAbbreviation(text)
+
+    /** 最后一个句号是否属于缩写（Mr. / e.g. / U.S.）或首字母（J.）。 */
+    private fun isAbbreviation(text: String): Boolean {
+        val end = text.lastIndexOf('.')
+        if (end < 0) return false
+        val word = text.substring(0, end + 1).takeLastWhile { !it.isWhitespace() }.trimStart('(', '"', '“', '\'')
+        val bare = word.trimEnd('.')
+        if (bare.length == 1 && bare[0].isLetter()) return true
+        // 中间还有句号的（U.S. / e.g.）都是缩写。
+        if (bare.contains('.')) return true
+        return bare.lowercase() in ABBREVIATIONS
+    }
+
     private companion object {
+        val ABBREVIATIONS = setOf(
+            "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "inc", "ltd", "co", "corp",
+            "no", "fig", "approx", "dept", "est", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+            "sept", "oct", "nov", "dec",
+        )
         val SENTENCE_ENDERS = setOf('。', '！', '？', '.', '!', '?', '…')
         val SOFT_BREAKS = setOf('，', '、', '；', ',', ';', ' ')
     }

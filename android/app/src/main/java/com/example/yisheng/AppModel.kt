@@ -43,6 +43,13 @@ class AppModel(context: Context) {
 
     val user: User? get() = (phase as? Phase.SignedIn)?.user
 
+    /**
+     * 正在进行的传译登记的“立刻结束”函数：会话结束时自己注销。
+     * 退出登录（包括登录失效被踢下线）时先调它，传译页面来不及走正常的结束流程，
+     * 但麦克风要马上释放、已有的字幕要在历史关闭之前存进去。
+     */
+    var activeSession: (() -> Unit)? = null
+
     init {
         api.onSessionExpired = { scope.launch { leave() } }
         scope.launch { bootstrap() }
@@ -89,6 +96,8 @@ class AppModel(context: Context) {
 
     suspend fun deleteAccount() {
         api.deleteAccount()
+        // 先结束可能还开着的传译（它会往历史里存一条），再把历史整个删掉。
+        endActiveSession()
         history.eraseAll()
         leave()
     }
@@ -111,7 +120,14 @@ class AppModel(context: Context) {
         phase = Phase.SignedIn(user)
     }
 
+    private fun endActiveSession() {
+        val end = activeSession ?: return
+        activeSession = null
+        end()
+    }
+
     private fun leave() {
+        endActiveSession()
         cachedUser = null
         usage = null
         history.close()

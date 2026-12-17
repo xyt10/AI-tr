@@ -15,7 +15,8 @@ export interface TokenPair {
 
 export interface TokenService {
   issuePair(userId: string): Promise<TokenPair>;
-  verifyAccess(token: string): Promise<string>;
+  /** 校验 access token，返回用户 id 和签发时刻（毫秒）。 */
+  verifyAccess(token: string): Promise<{ userId: string; issuedAt: number }>;
   rotate(refreshToken: string): Promise<TokenPair>;
   revoke(refreshToken: string): void;
   revokeAllForUser(userId: string): void;
@@ -60,6 +61,12 @@ export function createTokenService(db: DB, config: Config): TokenService {
   const revokeUser = db.prepare(
     'UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
   );
+  /** 让这个时刻之前签发的 access token 一并失效（JWT 本身无法撤回，见 requireUser）。 */
+  const invalidateAccess = db.prepare('UPDATE users SET tokens_valid_after = ? WHERE id = ?');
+  /** 宽限期内补发时，先作废这条链上仍有效的令牌：同一时刻每条链只留一个能用的令牌。 */
+  const replaceFamily = db.prepare(
+    'UPDATE refresh_tokens SET revoked_at = ?, replaced_at = ? WHERE family_id = ? AND revoked_at IS NULL',
+  );
   const purgeExpired = db.prepare('DELETE FROM refresh_tokens WHERE expires_at < ?');
 
   function signAccess(userId: string): Promise<string> {
@@ -97,8 +104,8 @@ export function createTokenService(db: DB, config: Config): TokenService {
     async verifyAccess(token) {
       try {
         const { payload } = await jwtVerify(token, key, { issuer: ISSUER, algorithms: ['HS256'] });
-        if (!payload.sub) throw new Error('missing sub');
-        return payload.sub;
+        if (!payload.sub || typeof payload.iat !== 'number') throw new Error('missing claims');
+        return { userId: payload.sub, issuedAt: payload.iat * 1000 };
       } catch {
         throw unauthorized('登录已过期，请重新登录');
       }
@@ -115,6 +122,9 @@ export function createTokenService(db: DB, config: Config): TokenService {
         const justReplaced =
           row.replaced_at !== null && now - row.replaced_at <= config.refreshGraceSeconds * 1000;
         if (justReplaced && row.expires_at >= now && !familyRevoked.get(row.family_id)) {
+          // 上一次换出来的令牌（客户端多半没收到）作废掉，再发一对新的。
+          // 否则宽限期内每用一次旧令牌就多出一个有效分支，被盗用也察觉不到。
+          replaceFamily.run(now, now, row.family_id);
           return pair(row.user_id, row.family_id);
         }
         // 过了宽限期的旧令牌再次出现，说明它可能被窃取：整条链全部作废。
@@ -133,7 +143,9 @@ export function createTokenService(db: DB, config: Config): TokenService {
     },
 
     revokeAllForUser(userId) {
-      revokeUser.run(Date.now(), userId);
+      const now = Date.now();
+      revokeUser.run(now, userId);
+      invalidateAccess.run(now, userId);
     },
   };
 }

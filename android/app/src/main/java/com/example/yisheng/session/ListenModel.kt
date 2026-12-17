@@ -65,7 +65,7 @@ class ListenModel(private val app: AppModel, context: Context) {
     private val sourceStream = TranscriptStream()
     private val channel = TranslationChannel(language, app.connector, app.api, scope) { app.settings.routePreference }
 
-    private val startedAtWallClock = System.currentTimeMillis()
+    private var startedAtWallClock = System.currentTimeMillis()
     private var accumulatedMillis = 0L
     private var runningSince: Long? = null
     private var pausedByInterruption = false
@@ -74,12 +74,17 @@ class ListenModel(private val app: AppModel, context: Context) {
     /** 前台服务是否已经在运行。 */
     private var serviceRunning = false
     private var recordSaved = false
+    private var disposed = false
+
+    /** 登记到 [AppModel.activeSession] 的函数；用同一个对象，注销时才认得出是自己。 */
+    private val ender: () -> Unit = { dispose() }
 
     val isLive: Boolean get() = phase == Phase.Running
 
     init {
         audio.pipeline.playbackEnabled = playVoice
         wire()
+        app.activeSession = ender
     }
 
     /** 到现在为止实际传译了多少秒。只有真正在传译的时间才算，暂停和出错期间不算。 */
@@ -97,11 +102,16 @@ class ListenModel(private val app: AppModel, context: Context) {
             phase = Phase.MicrophoneDenied
             return
         }
+        startedAtWallClock = System.currentTimeMillis()
         resume()
     }
 
     /** 暂停：关麦并结束当前连接（暂停期间不计时长）；已有字幕保留。 */
-    fun pause() = pause(byInterruption = false)
+    fun pause() {
+        // 用户自己的操作优先：之后打断结束时不再自动继续。
+        pausedByInterruption = false
+        pause(byInterruption = false)
+    }
 
     /**
      * @param byInterruption 被来电等打断而暂停。这时前台服务要留着：打断多半发生在锁屏或后台，
@@ -117,7 +127,10 @@ class ListenModel(private val app: AppModel, context: Context) {
     }
 
     /** 开始、继续，或出错后重试。 */
-    fun resume() = resume(afterInterruption = false)
+    fun resume() {
+        pausedByInterruption = false
+        resume(afterInterruption = false)
+    }
 
     private fun resume(afterInterruption: Boolean) {
         // 打断结束后自动继续时，如果前台服务起不来（App 在后台），录到的只会是静音：
@@ -173,6 +186,11 @@ class ListenModel(private val app: AppModel, context: Context) {
         publishTranscripts()
         saveRecord()
         moveTo(Phase.Ended)
+        unregister()
+    }
+
+    private fun unregister() {
+        if (app.activeSession === ender) app.activeSession = null
     }
 
     /**
@@ -180,8 +198,12 @@ class ListenModel(private val app: AppModel, context: Context) {
      * 立刻释放麦克风，并把已经得到的字幕存进历史。
      */
     fun dispose() {
+        if (disposed) return
+        disposed = true
+        unregister()
         if (phase != Phase.Ended) {
-            channel.stop()
+            // 不能只 stop：收尾协程会随下面的 scope.cancel() 一起被取消，连接就断不掉了。
+            channel.cancel()
             release()
             translatedStream.finish()
             sourceStream.finish()

@@ -189,6 +189,11 @@ final class AudioPipeline {
         playbackHorizon += .seconds(Double(samples.count) / PCM16.sampleRate)
     }
 
+    /// 译音是否还在播放（含系统输出的一点延迟）。对话模式据此决定什么时候开麦。
+    var isPlaying: Bool {
+        isRunning && playbackHorizon + .milliseconds(200) > ContinuousClock.now
+    }
+
     /// 立刻停掉还没播完的译音（用户开始说话、关闭译音时）。
     func stopPlayback() {
         guard isRunning else { return }

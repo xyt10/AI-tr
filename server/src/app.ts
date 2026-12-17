@@ -1,7 +1,7 @@
 import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import Fastify from 'fastify';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import { ZodError } from 'zod';
 import { registerAdminRoutes } from './admin/routes.ts';
 import { createAppleVerifier } from './auth/apple.ts';
@@ -47,25 +47,33 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     relays: createRelayRegistry(),
   };
 
+  /**
+   * 错误码同时放进响应头 `X-Error-Code`：WebSocket 握手失败时，
+   * App 的 WebSocket 库只拿得到状态码和响应头、读不到响应体，
+   * 而同是 429 的“额度用完”和“请求太频繁”必须区分开（前者不该重试，后者稍后重试即可）。
+   */
+  function sendError(reply: FastifyReply, status: number, code: string, message: string) {
+    return reply.code(status).header('X-Error-Code', code).send({ error: { code, message } });
+  }
+
   app.setErrorHandler((error: unknown, request, reply) => {
     if (error instanceof HttpError) {
-      return reply.code(error.status).send({ error: { code: error.code, message: error.message } });
+      return sendError(reply, error.status, error.code, error.message);
     }
     if (error instanceof ZodError) {
-      const message = error.issues[0]?.message ?? '请求参数不正确';
-      return reply.code(400).send({ error: { code: 'invalid_request', message } });
+      return sendError(reply, 400, 'invalid_request', error.issues[0]?.message ?? '请求参数不正确');
     }
 
     const status = (error as { statusCode?: number }).statusCode;
     if (status === 429) {
-      return reply.code(429).send({ error: { code: 'rate_limited', message: '操作太频繁，请稍后再试' } });
+      return sendError(reply, 429, 'rate_limited', '操作太频繁，请稍后再试');
     }
     if (typeof status === 'number' && status >= 400 && status < 500) {
-      return reply.code(status).send({ error: { code: 'invalid_request', message: '请求参数不正确' } });
+      return sendError(reply, status, 'invalid_request', '请求参数不正确');
     }
 
     request.log.error({ err: error }, '未处理的错误');
-    return reply.code(500).send({ error: { code: 'internal', message: '服务器开小差了，请稍后再试' } });
+    return sendError(reply, 500, 'internal', '服务器开小差了，请稍后再试');
   });
 
   await app.register(rateLimit, { max: 120, timeWindow: '1 minute' });

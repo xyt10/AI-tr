@@ -183,4 +183,14 @@ struct ConnectorTests {
         #expect(harness.routes == [.relay])
         #expect(harness.http.requests.isEmpty)
     }
+
+    @Test func 指定直连时OpenAI拒绝短期令牌_不当成登录失效() async throws {
+        let harness = Harness()
+        harness.directError.withLock { $0 = .unauthorized }
+
+        await #expect(throws: TranslationError.rejected(status: 401)) {
+            _ = try await harness.connector.connect(language: .chinese, preference: .direct)
+        }
+        #expect(harness.routes == [.direct])
+    }
 }

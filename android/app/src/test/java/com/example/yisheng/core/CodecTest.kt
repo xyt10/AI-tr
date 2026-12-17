@@ -78,10 +78,32 @@ class CodecTest {
 
         // 小端：0x0102 → 02 01。
         assertArrayEquals(byteArrayOf(0x02, 0x01), Pcm16.bytes(shortArrayOf(0x0102)))
+    }
 
-        val out = ShortArray(2)
-        assertEquals(2, Pcm16.halve(shortArrayOf(10, 20, -30, -50, 99), 5, out))
-        assertArrayEquals(shortArrayOf(15, -40), out)
+    @Test
+    fun `48kHz 降到 24kHz：语音频段保留，12kHz 以上被滤掉`() {
+        fun amplitudeAfterDecimating(frequency: Double): Double {
+            val input = ShortArray(4800) { (10_000 * kotlin.math.sin(2 * Math.PI * frequency * it / 48_000)).toInt().toShort() }
+            val out = ShortArray(input.size / 2 + 1)
+            // 分成奇数长度的几段送进去，验证跨调用时节奏不乱。
+            val decimator = HalfRateDecimator()
+            var written = 0
+            var offset = 0
+            for (size in listOf(959, 961, 2880)) {
+                val part = input.copyOfRange(offset, offset + size)
+                val partOut = ShortArray(size / 2 + 1)
+                val count = decimator.process(part, size, partOut)
+                partOut.copyInto(out, written, 0, count)
+                written += count
+                offset += size
+            }
+            assertEquals(2400, written)
+            // 跳过开头滤波器还没填满的那一小段。
+            return out.copyOfRange(100, written).maxOf { kotlin.math.abs(it.toInt()) }.toDouble()
+        }
+
+        assertEquals(10_000.0, amplitudeAfterDecimating(1_000.0), 300.0)
+        assertTrue(amplitudeAfterDecimating(18_000.0) < 500)
     }
 
     @Test
@@ -132,6 +154,31 @@ class TranscriptStreamTest {
         assertTrue(lines[0].isFinal)
         assertTrue("第一行有 ${lines[0].text.length} 个字符", lines[0].text.length <= 40)
         assertEquals(words, lines.flatMap { it.text.trim().split(" ") })
+    }
+
+    @Test
+    fun `英文句号后面紧跟数字或缩写时不换行，跟着空格的正常句末才换行`() {
+        val stream = TranscriptStream()
+        stream.append("The price went up by 3.", 0.0)
+        stream.append("5 percent according to Mr.", 0.1)
+        stream.append(" Smith and the U.S.", 0.2)
+        stream.append(" team. ", 0.3)
+        stream.append("Next topic", 0.4)
+
+        assertEquals(
+            listOf("The price went up by 3.5 percent according to Mr. Smith and the U.S. team.", "Next topic"),
+            stream.lines.map { it.text },
+        )
+        assertTrue(stream.lines[0].isFinal)
+    }
+
+    @Test
+    fun `句号后另起的话以空格开头时换行`() {
+        val stream = TranscriptStream()
+        stream.append("This is the first sentence.", 0.0)
+        assertTrue(!stream.lines[0].isFinal)
+        stream.append(" Second one", 0.1)
+        assertEquals(listOf("This is the first sentence.", "Second one"), stream.lines.map { it.text })
     }
 
     @Test

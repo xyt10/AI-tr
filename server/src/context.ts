@@ -52,11 +52,15 @@ export async function requireUser(ctx: AppContext, request: FastifyRequest): Pro
   const header = request.headers.authorization;
   if (!header?.startsWith('Bearer ')) throw unauthorized();
 
-  const userId = await ctx.tokens.verifyAccess(header.slice('Bearer '.length).trim());
-  const user = ctx.db.prepare('SELECT disabled_at FROM users WHERE id = ?').get(userId) as
-    | { disabled_at: number | null }
-    | undefined;
+  const { userId, issuedAt } = await ctx.tokens.verifyAccess(header.slice('Bearer '.length).trim());
+  const user = ctx.db
+    .prepare('SELECT disabled_at, tokens_valid_after FROM users WHERE id = ?')
+    .get(userId) as { disabled_at: number | null; tokens_valid_after: number | null } | undefined;
   if (!user) throw unauthorized('账号不存在');
+  // JWT 里的签发时间只精确到秒，所以按秒比较：同一秒内改密码后新发的令牌不能被误杀。
+  if (user.tokens_valid_after !== null && issuedAt < Math.floor(user.tokens_valid_after / 1000) * 1000) {
+    throw unauthorized('登录已失效，请重新登录');
+  }
   // 封禁要立刻生效，不能等登录令牌自己过期。返回 401 而不是 403：
   // App 收到 401 会去换新令牌，而封禁时令牌已全部作废，于是 App 自动退回登录页。
   if (user.disabled_at !== null) throw unauthorized('账号已被停用');

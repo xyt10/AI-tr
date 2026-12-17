@@ -101,6 +101,8 @@ class HistoryStore(private val directory: File) {
     }
 
     fun add(record: SessionRecord) {
+        // 已经退出登录：不能把这条记录留在内存里，让下一个登录的账号看到。
+        if (file == null) return
         records = (listOf(record) + records).take(LIMIT)
         persist()
     }

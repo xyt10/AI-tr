@@ -56,6 +56,10 @@ final class ListenModel {
     @ObservationIgnored private var accumulated: TimeInterval = 0
     @ObservationIgnored private var runningSince: Date?
     @ObservationIgnored private var levelDecay: Task<Void, Never>?
+    @ObservationIgnored private var recordSaved = false
+    @ObservationIgnored private var disposed = false
+    /// 登记到 `AppModel.activeSession` 的那一个，注销时按身份认出自己。
+    @ObservationIgnored private var ender: AppModel.SessionEnder?
 
     init(app: AppModel) {
         self.app = app
@@ -69,6 +73,10 @@ final class ListenModel {
 
         audio.playbackEnabled = playVoice
         wire()
+
+        let ender = AppModel.SessionEnder { [weak self] in self?.dispose() }
+        self.ender = ender
+        app.activeSession = ender
     }
 
     var isLive: Bool { phase == .running }
@@ -93,6 +101,8 @@ final class ListenModel {
     /// 暂停：关麦并结束当前连接（暂停期间不计时长）；已有字幕保留。
     func pause() {
         guard phase == .running else { return }
+        // 用户自己的操作优先：之后打断结束时不再自动继续（被打断时由调用处重新标记）。
+        pausedByInterruption = false
         phase = .paused
         audio.stop()
         channel.stop()
@@ -101,6 +111,7 @@ final class ListenModel {
 
     /// 开始、继续，或出错后重试。
     func resume() {
+        pausedByInterruption = false
         do {
             try startAudio()
         } catch {
@@ -142,6 +153,30 @@ final class ListenModel {
         source.finish()
         saveRecord()
         phase = .ended
+        unregister()
+    }
+
+    /// 页面被直接撤掉、来不及走正常的结束流程时调用（例如登录失效被踢回登录页）：
+    /// 立刻断开连接，释放麦克风和音频会话，把已有的字幕存进历史。
+    func dispose() {
+        guard !disposed else { return }
+        disposed = true
+        unregister()
+        guard phase != .ended else { return }
+
+        channel.cancel()
+        audio.shutdown()
+        AudioSessionManager.deactivate()
+        levelDecay?.cancel()
+        level = 0
+        translated.finish()
+        source.finish()
+        saveRecord()
+        phase = .ended
+    }
+
+    private func unregister() {
+        if let ender, app.activeSession === ender { app.activeSession = nil }
     }
 
     // MARK: - 内部
@@ -187,8 +222,8 @@ final class ListenModel {
         audio.onInterruption = { [weak self] began in
             guard let self else { return }
             if began, self.phase == .running {
-                self.pausedByInterruption = true
                 self.pause()
+                self.pausedByInterruption = true
             } else if !began, self.pausedByInterruption, self.phase == .paused {
                 self.pausedByInterruption = false
                 self.resume()
@@ -235,8 +270,10 @@ final class ListenModel {
         }
     }
 
+    /// 正常结束和强制结束都会走到这里，只存一次。
     private func saveRecord() {
-        guard !translated.isEmpty || !source.isEmpty else { return }
+        guard !recordSaved, !translated.isEmpty || !source.isEmpty else { return }
+        recordSaved = true
         app.history.add(SessionRecord(
             startedAt: startedAt,
             duration: elapsed(),

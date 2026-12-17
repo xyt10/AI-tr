@@ -40,6 +40,10 @@ class SessionAudio(context: Context, private val settings: SettingsStore) {
     var outputLockedToInput by mutableStateOf(false)
         private set
 
+    /** 译音是否只有用户自己听得到（耳机、助听器等），而不是从扬声器外放。 */
+    val outputIsPrivate: Boolean
+        get() = currentOutput.let { it != null && it.kind != AudioPort.Kind.SPEAKER }
+
     /** 现在是否应该在录放音。设备变化时据此决定要不要按新线路重启。 */
     var shouldRun: () -> Boolean = { false }
 

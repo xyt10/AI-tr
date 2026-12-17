@@ -196,6 +196,9 @@ class WebSocketTranslationSession(
             return when {
                 status == 101 -> null
                 status == 401 || status == 403 -> TranslationError.Unauthorized
+                // 同是 429，“额度用完”不该重试，“请求太频繁”稍后再试就好。
+                // 握手失败时服务器把错误码放在响应头里说明是哪一种。
+                status == 429 && response.header("X-Error-Code") == "rate_limited" -> TranslationError.Rejected(429)
                 status == 429 -> TranslationError.QuotaExceeded
                 status >= 400 -> TranslationError.Rejected(status)
                 else -> null

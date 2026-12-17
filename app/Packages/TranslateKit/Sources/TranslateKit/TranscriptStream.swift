@@ -50,6 +50,12 @@ public struct TranscriptStream: Sendable, Equatable {
         }
         lastActivity = time
 
+        // 上一段以英文句号结尾时先不换行（可能是 3.5 或 Mr. 这样的小数点、缩写），
+        // 等这一段来了再看：以空白开头才说明那是句末。
+        if let last = lines.last, !last.isFinal, delta.first?.isWhitespace == true, endsWithPeriodBreak(last.text) {
+            finishCurrentLine()
+        }
+
         if lines.last?.isFinal ?? true {
             // 新行不以空白开头。
             let trimmed = String(delta.drop(while: \.isWhitespace))
@@ -77,6 +83,31 @@ public struct TranscriptStream: Sendable, Equatable {
         }
     }
 
+    /// 以英文句号结尾、够长、而且句号前不是缩写：下一段以空白开头时就该换行。
+    private func endsWithPeriodBreak(_ text: String) -> Bool {
+        text.count >= minimumLineLength && text.last == "." && !Self.isAbbreviation(text)
+    }
+
+    private static let abbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "inc", "ltd", "co", "corp",
+        "no", "fig", "approx", "dept", "est", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+        "sept", "oct", "nov", "dec",
+    ]
+
+    /// 最后一个句号是否属于缩写（Mr. / e.g. / U.S.）或首字母（J.）。
+    private static func isAbbreviation(_ text: String) -> Bool {
+        guard let end = text.lastIndex(of: ".") else { return false }
+        let head = text[...end]
+        let start = head.lastIndex(where: \.isWhitespace).map(head.index(after:)) ?? head.startIndex
+        let word = head[start...].drop(while: { "(\"“'".contains($0) })
+        var bare = word
+        while bare.last == "." { bare = bare.dropLast() }
+        if bare.count == 1, bare.first?.isLetter == true { return true }
+        // 中间还有句号的（U.S. / e.g.）都是缩写。
+        if bare.contains(".") { return true }
+        return abbreviations.contains(bare.lowercased())
+    }
+
     private mutating func breakIfNeeded() {
         guard let index = lines.indices.last else { return }
         let text = lines[index].text
@@ -84,8 +115,12 @@ public struct TranscriptStream: Sendable, Equatable {
         if text.count >= minimumLineLength,
            let last = text.last(where: { !$0.isWhitespace }),
            Self.sentenceEnders.contains(last) {
-            finishCurrentLine()
-            return
+            // 英文句号紧贴在末尾时还看不出是不是句末，留给下一段决定（见 append）。
+            let undecided = last == "." && text.last == "."
+            if !undecided && !(last == "." && Self.isAbbreviation(text)) {
+                finishCurrentLine()
+                return
+            }
         }
 
         guard text.count > maximumLineLength else { return }

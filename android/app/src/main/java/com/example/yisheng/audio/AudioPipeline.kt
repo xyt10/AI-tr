@@ -17,6 +17,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
+import com.example.yisheng.core.HalfRateDecimator
 import com.example.yisheng.core.Pcm16
 import com.example.yisheng.core.PcmChunker
 import java.util.concurrent.LinkedBlockingQueue
@@ -83,7 +85,14 @@ class AudioPipeline(context: Context) {
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> onInterruption?.invoke(true)
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // 永久失去焦点（例如用户去别的 App 放音乐）：系统已经把我们移出焦点栈，
+                // 之后不会再发 GAIN。必须忘掉这次申请，下次开始时重新申请，否则会在没有焦点的情况下录放音，
+                // 之后的焦点变化也收不到。
+                abandonFocus()
+                onInterruption?.invoke(true)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> onInterruption?.invoke(true)
             AudioManager.AUDIOFOCUS_GAIN -> onInterruption?.invoke(false)
         }
     }
@@ -115,6 +124,8 @@ class AudioPipeline(context: Context) {
         } catch (failure: AudioFailure) {
             stop()
             resetSystemRouting()
+            // 没能开始录放音就把焦点还回去，不要让别的 App 的声音一直被压着。
+            abandonFocus()
             throw failure
         }
         isRunning = true
@@ -133,8 +144,7 @@ class AudioPipeline(context: Context) {
     fun shutdown() {
         stop()
         manager.unregisterAudioDeviceCallback(deviceCallback)
-        focusRequest?.let(manager::abandonAudioFocusRequest)
-        focusRequest = null
+        abandonFocus()
     }
 
     // endregion
@@ -152,6 +162,9 @@ class AudioPipeline(context: Context) {
         player?.flush()
     }
 
+    /** 译音是否还在播放（含系统缓冲的延迟）。对话模式据此决定什么时候开麦。 */
+    val isPlaying: Boolean get() = player?.isPlaying == true
+
     // endregion
 
     // region 系统音频状态
@@ -168,6 +181,11 @@ class AudioPipeline(context: Context) {
             .build()
         manager.requestAudioFocus(request)
         focusRequest = request
+    }
+
+    private fun abandonFocus() {
+        focusRequest?.let(manager::abandonAudioFocusRequest)
+        focusRequest = null
     }
 
     private fun applySystemRouting(route: AudioRoute) {
@@ -309,9 +327,10 @@ class AudioPipeline(context: Context) {
         override fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val buffer = ShortArray(rate / 50) // 20ms
-            val halved = ShortArray(buffer.size / 2)
+            val halved = ShortArray(buffer.size / 2 + 1)
             val chunker = PcmChunker()
-            val needsHalving = rate != Pcm16.SAMPLE_RATE
+            // 48kHz 录音时先低通滤波再隔一取一；滤波器带状态，整条录音共用一个。
+            val decimator = if (rate != Pcm16.SAMPLE_RATE) HalfRateDecimator() else null
 
             while (running) {
                 val read = record.read(buffer, 0, buffer.size)
@@ -322,7 +341,7 @@ class AudioPipeline(context: Context) {
                     chunker.reset()
                     continue
                 }
-                val bytes = if (needsHalving) Pcm16.bytes(halved, Pcm16.halve(buffer, read, halved))
+                val bytes = if (decimator != null) Pcm16.bytes(halved, decimator.process(buffer, read, halved))
                 else Pcm16.bytes(buffer, read)
                 for (chunk in chunker.append(bytes)) {
                     onChunk?.invoke(chunk)
@@ -347,25 +366,87 @@ class AudioPipeline(context: Context) {
         private var running = true
         private val queue = LinkedBlockingQueue<ByteArray>()
 
+        /**
+         * 每次 [flush] 加一。播放线程取出一块之后、写进系统之前要核对它：
+         * 否则刚取出还没写的那一块会在“停止播放”之后照样放出来，对话模式下还会被麦克风录进去。
+         */
+        @Volatile
+        private var generation = 0
+
+        /**
+         * 本轮（上次 [flush] 以来）写进系统的帧数。和 [generation] 一起由 [lock] 保护：
+         * 冲掉之前写进去、冲掉之后才来记账的那一段不能算数，否则会一直以为还有没播完的。
+         */
+        private val lock = Any()
+        private var framesWritten = 0L
+
+        /** 上次 [flush] 后播放头的位置。按理会清零，但不依赖这一点。 */
+        @Volatile
+        private var headBase = 0L
+
+        /** 最近一次看到还有没播完的音频的时刻（elapsedRealtime 毫秒）。只在主线程上用。 */
+        private var lastBusyAt = 0L
+
         override fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             while (running) {
+                val taken = generation
                 val pcm = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                if (running) track.write(pcm, 0, pcm.size)
+                // 分成 20ms 的小段写，每段前都核对一次：被冲掉时最多多出 20ms。
+                var offset = 0
+                while (running && offset < pcm.size && taken == generation) {
+                    val length = minOf(WRITE_SLICE_BYTES, pcm.size - offset)
+                    val written = track.write(pcm, offset, length)
+                    if (written <= 0) break
+                    synchronized(lock) {
+                        if (taken == generation) framesWritten += written / 2
+                    }
+                    offset += written
+                }
             }
         }
 
+        /**
+         * 还有没播完的译音：队列里有，或者写进系统的帧数多于播放头走过的帧数。
+         * 按实际播放进度判断，不按入队时间估算：系统缓冲攒够才开始播、中途断流，估算都会偏早。
+         * 播放头到头之后再多算 [PLAYBACK_TAIL_MS]，留给硬件输出的延迟。
+         */
+        val isPlaying: Boolean
+            get() {
+                val now = SystemClock.elapsedRealtime()
+                if (queue.isNotEmpty() || unplayedFrames() > 0) lastBusyAt = now
+                return now - lastBusyAt < PLAYBACK_TAIL_MS
+            }
+
+        private fun unplayedFrames(): Long {
+            val written = synchronized(lock) { framesWritten }
+            val played = (head() ?: return 0) - headBase
+            return written - played
+        }
+
+        /** 播放头：32 位无符号帧数，按 24kHz 要两天多才回绕一次。 */
+        private fun head(): Long? =
+            runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrNull()
+
         fun enqueue(pcm: ByteArray) {
             queue.offer(pcm)
+            lastBusyAt = SystemClock.elapsedRealtime()
         }
 
         fun flush() {
-            queue.clear()
+            synchronized(lock) {
+                // 先清队列再换代：播放线程换代之后取到的只能是之后新排的音频。
+                queue.clear()
+                generation += 1
+                framesWritten = 0
+            }
+            lastBusyAt = 0L
             runCatching {
                 track.pause()
                 track.flush()
                 track.play()
             }
+            headBase = head() ?: 0
         }
 
         fun shutdown() {
@@ -376,5 +457,13 @@ class AudioPipeline(context: Context) {
             runCatching { join(500) }
             track.release()
         }
+    }
+
+    private companion object {
+        /** 20ms 的 24kHz PCM16。 */
+        const val WRITE_SLICE_BYTES = Pcm16.SAMPLE_RATE / 50 * 2
+
+        /** 播放头走完之后，声音从扬声器出来还要一点时间。 */
+        const val PLAYBACK_TAIL_MS = 300L
     }
 }

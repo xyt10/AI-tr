@@ -216,12 +216,10 @@ test('封禁：令牌立刻失效、不能再登录和换令牌；解封后恢�
   const again = await t.app.inject({ method: 'POST', url: '/auth/register', payload: { email: 'user@example.com', password: PASSWORD } });
   assert.equal(again.statusCode, 409);
 
-  // 找回密码也拿不到令牌。
-  await t.app.inject({ method: 'POST', url: '/auth/forgot', payload: { email: 'user@example.com' } });
-  const code = t.mailbox.get('user@example.com');
-  assert.ok(code);
-  const reset = await t.app.inject({ method: 'POST', url: '/auth/reset', payload: { email: 'user@example.com', code, password: 'another-password' } });
-  assert.equal(reset.statusCode, 403);
+  // 找回密码不给被封的账号发验证码，但照样返回成功，外人看不出它被封了。
+  const forgot = await t.app.inject({ method: 'POST', url: '/auth/forgot', payload: { email: 'user@example.com' } });
+  assert.equal(forgot.statusCode, 204);
+  assert.equal(t.mailbox.get('user@example.com'), undefined);
 
   const unbanned = await t.app.inject({
     method: 'PATCH',
@@ -231,8 +229,41 @@ test('封禁：令牌立刻失效、不能再登录和换令牌；解封后恢�
   });
   assert.equal(unbanned.json().user.disabledAt, null);
 
-  const back = await t.app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'user@example.com', password: 'another-password' } });
+  const back = await t.app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'user@example.com', password: PASSWORD } });
   assert.equal(back.statusCode, 200, back.body);
+  await t.close();
+});
+
+test('封禁前申请的验证码，封禁后不能用来改密码', async () => {
+  const t = await createTestApp();
+  const admin = await registerAdmin(t);
+  const user = await register(t.app, 'user@example.com', PASSWORD);
+
+  await t.app.inject({ method: 'POST', url: '/auth/forgot', payload: { email: 'user@example.com' } });
+  const code = t.mailbox.get('user@example.com');
+  assert.ok(code);
+
+  await t.app.inject({
+    method: 'PATCH',
+    url: `/admin/api/users/${user.user.id}`,
+    headers: bearer(admin.accessToken),
+    payload: { disabled: true },
+  });
+  const reset = await t.app.inject({ method: 'POST', url: '/auth/reset', payload: { email: 'user@example.com', code, password: 'another-password' } });
+  assert.equal(reset.statusCode, 403);
+  assert.equal(reset.json().error.code, 'account_disabled');
+
+  // 密码没有被改掉：解封后旧密码照样能登录，新密码不行。
+  await t.app.inject({
+    method: 'PATCH',
+    url: `/admin/api/users/${user.user.id}`,
+    headers: bearer(admin.accessToken),
+    payload: { disabled: false },
+  });
+  const login = (password: string) =>
+    t.app.inject({ method: 'POST', url: '/auth/login', payload: { email: 'user@example.com', password } });
+  assert.equal((await login('another-password')).statusCode, 401);
+  assert.equal((await login(PASSWORD)).statusCode, 200);
   await t.close();
 });
 

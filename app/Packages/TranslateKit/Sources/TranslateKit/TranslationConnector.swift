@@ -63,7 +63,13 @@ public actor TranslationConnector {
         let grant = try await api.mintClientSecret(language: language)
         let session = makeSession(TranslationEndpoint(
             url: grant.url, bearerToken: grant.clientSecret, route: .direct, sessionJSON: grant.sessionJSON))
-        try await session.open(timeout: openTimeout)
+        do {
+            try await session.open(timeout: openTimeout)
+        } catch TranslationError.unauthorized {
+            // 直连时的 401 来自 OpenAI（短期令牌不被接受），不是用户的登录失效：
+            // 不能让上层当成“请重新登录”，按一次普通的握手被拒处理（可以重试、可以回落中转）。
+            throw TranslationError.rejected(status: 401)
+        }
         return TranslationConnection(session: session, route: .direct, mintId: grant.mintId)
     }
 
@@ -86,7 +92,7 @@ public actor TranslationConnector {
             switch error {
             case .timeout, .unreachable, .rejected: true
             case .unauthorized:
-                // 直连时的 401 来自 OpenAI（短期令牌不被接受），不是用户登录失效。
+                // connectDirect 已把 OpenAI 的 401 换成 .rejected；这里留着兜底。
                 true
             case .quotaExceeded, .upstream, .server: false
             }

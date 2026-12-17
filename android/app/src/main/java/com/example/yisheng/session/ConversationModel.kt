@@ -28,6 +28,9 @@ import java.util.UUID
  *
  * 谁点了自己的麦克风按钮，录音就只送进“译成对方语言”的那条通道。
  * 这样外放的译音不会被另一条通道听到再翻回去，没人说话时也不产生费用。
+ *
+ * 外放时，上一位说话人的译音还没播完就点麦克风，会先排队（[pendingSide]），
+ * 等译音放完再自动开麦：既不打断对方要听的内容，也不把它录进去。再点一次可以不等。
  * 只在主线程上使用。
  */
 class ConversationModel(private val app: AppModel, context: Context) {
@@ -57,6 +60,10 @@ class ConversationModel(private val app: AppModel, context: Context) {
     /** 当前正在说话的一方。 */
     var activeSide by mutableStateOf<Side?>(null)
         private set
+
+    /** 点了麦克风、正在等上一段译音播完的一方。 */
+    var pendingSide by mutableStateOf<Side?>(null)
+        private set
     var errorMessage by mutableStateOf<UiText?>(null)
         private set
     var level by mutableFloatStateOf(0f)
@@ -76,18 +83,32 @@ class ConversationModel(private val app: AppModel, context: Context) {
     @Volatile
     private var router: TranslationChannel? = null
 
-    private val startedAtWallClock = System.currentTimeMillis()
-    private val startedAt = SystemClock.elapsedRealtime()
+    private var startedAtWallClock = System.currentTimeMillis()
+    /** 有人在说话（录音送进翻译）的累计时长：和收听模式一样，只记真正在传译的时间。 */
+    private var speakingMillis = 0L
+    private var speakingSince: Long? = null
     private var levelDecay: Job? = null
+    private var disposed = false
+
+    /** 登记到 [AppModel.activeSession] 的函数；用同一个对象，注销时才认得出是自己。 */
+    private val ender: () -> Unit = { dispose() }
 
     /** 正在进行的这一轮发言，以及说话期间先攒着的译音。 */
     private var activeTurnId: String? = null
     private val heldAudio = mutableListOf<ByteArray>()
     private var recordSaved = false
 
+    /** 还没收尾的那几轮：谁说的，以及最近一次有动静（开口、说完、收到原文/译文/译音）的时刻。 */
+    private class LiveTurn(val side: Side, var lastActivity: Long)
+
+    private val liveTurns = mutableMapOf<String, LiveTurn>()
+    private val statuses = mutableMapOf<Side, TranslationChannel.Status>()
+    private var waiting: Job? = null
+
     init {
         audio.pipeline.playbackEnabled = app.settings.playVoice
         wire()
+        app.activeSession = ender
     }
 
     private fun channel(language: OutputLanguage) =
@@ -105,6 +126,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
             phase = Phase.MICROPHONE_DENIED
             return
         }
+        startedAtWallClock = System.currentTimeMillis()
         try {
             startAudio()
         } catch (failure: AudioFailure) {
@@ -113,15 +135,78 @@ class ConversationModel(private val app: AppModel, context: Context) {
         phase = Phase.READY
     }
 
-    /** 点击某一方的麦克风：开始说 / 说完了。 */
+    /** 点击某一方的麦克风：开始说 / 说完了 / 排队时点第二下，不等了。 */
     fun toggle(side: Side) {
         if (phase != Phase.READY) return
+        if (pendingSide == side) {
+            cancelWait()
+            begin(side, interruptPlayback = true)
+            return
+        }
         if (activeSide == side) {
             deactivate()
             return
         }
+        cancelWait()
+        // 说话人没点停止、对方直接点了自己的麦克风：先结束上一轮，它攒下的译音这时开始播。
         deactivate()
 
+        if (mustWait()) {
+            queue(side)
+        } else {
+            begin(side, interruptPlayback = !audio.outputIsPrivate)
+        }
+    }
+
+    /**
+     * 外放且译音还没放完（或还在路上）时要等：这时开麦，要么得掐掉对方正在听的译音，
+     * 要么译音会被麦克风录进去。戴耳机时译音只有自己听得到，不用等。
+     */
+    private fun mustWait(): Boolean {
+        val pipeline = audio.pipeline
+        if (audio.outputIsPrivate || !pipeline.playbackEnabled || !pipeline.isRunning) return false
+        return pipeline.isPlaying || awaitingVoice()
+    }
+
+    /**
+     * 还可能有译音要来：所在通道正在第一次连接，或者连着且最近还有动静。
+     * 不看“这一轮有没有收尾”：服务端收尾要等宽限期，断线重试更久，那时等下去也等不来声音。
+     */
+    private fun awaitingVoice(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        return liveTurns.values.any { turn ->
+            when (statuses[turn.side]) {
+                TranslationChannel.Status.Connecting -> true
+                is TranslationChannel.Status.Live -> now - turn.lastActivity < QUIET_MILLIS
+                else -> false
+            }
+        }
+    }
+
+    private fun touch(id: String?) {
+        liveTurns[id ?: return]?.lastActivity = SystemClock.elapsedRealtime()
+    }
+
+    private fun queue(side: Side) {
+        pendingSide = side
+        waiting = scope.launch {
+            val deadline = SystemClock.elapsedRealtime() + MAX_WAIT_MILLIS
+            while (mustWait() && SystemClock.elapsedRealtime() < deadline) {
+                delay(WAIT_POLL_MILLIS)
+            }
+            waiting = null
+            pendingSide = null
+            if (phase == Phase.READY) begin(side, interruptPlayback = true)
+        }
+    }
+
+    private fun cancelWait() {
+        waiting?.cancel()
+        waiting = null
+        pendingSide = null
+    }
+
+    private fun begin(side: Side, interruptPlayback: Boolean) {
         if (!audio.pipeline.isRunning) {
             try {
                 startAudio()
@@ -132,14 +217,16 @@ class ConversationModel(private val app: AppModel, context: Context) {
         }
 
         errorMessage = null
-        // 开口时打断还没播完的上一段译音，免得被麦克风录进去。
         heldAudio.clear()
-        audio.pipeline.stopPlayback()
+        // 外放时开口前停掉还没播完的译音，免得被麦克风录进去；戴耳机时让它接着播。
+        if (interruptPlayback) audio.pipeline.stopPlayback()
 
         val turn = Turn(UUID.randomUUID().toString(), side)
         turns = turns + turn
+        liveTurns[turn.id] = LiveTurn(side, SystemClock.elapsedRealtime())
         activeSide = side
         activeTurnId = turn.id
+        speakingSince = SystemClock.elapsedRealtime()
 
         val channel = channels.getValue(side)
         channel.start(turn.id)
@@ -149,18 +236,30 @@ class ConversationModel(private val app: AppModel, context: Context) {
 
     suspend fun end() {
         if (phase == Phase.ENDING || phase == Phase.ENDED) return
+        cancelWait()
         deactivate()
         phase = Phase.ENDING
         channels.values.forEach { it.stopAndWait() }
         release()
         saveRecord()
         phase = Phase.ENDED
+        unregister()
+    }
+
+    private fun unregister() {
+        if (app.activeSession === ender) app.activeSession = null
     }
 
     /** 页面被销毁而没有走正常的结束流程时调用：立刻释放麦克风，并把已有的对话存进历史。 */
     fun dispose() {
+        if (disposed) return
+        disposed = true
+        unregister()
         if (phase != Phase.ENDED) {
-            channels.values.forEach { it.stop() }
+            cancelWait()
+            deactivate()
+            // 不能只 stop：收尾协程会随下面的 scope.cancel() 一起被取消，连接就断不掉了。
+            channels.values.forEach { it.cancel() }
             release()
             saveRecord()
         }
@@ -180,12 +279,15 @@ class ConversationModel(private val app: AppModel, context: Context) {
 
     private fun deactivate() {
         val side = activeSide ?: return
+        touch(activeTurnId)
         audio.pipeline.captureEnabled = false
         router = null
         channels[side]?.stop()
         activeSide = null
         activeTurnId = null
         level = 0f
+        speakingSince?.let { speakingMillis += SystemClock.elapsedRealtime() - it }
+        speakingSince = null
 
         // 说完了：把说话期间攒下的译音放给对方听，后续到达的部分会接着播。
         heldAudio.forEach(audio.pipeline::play)
@@ -201,6 +303,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
     private fun wire() {
         audio.shouldRun = { phase == Phase.READY }
         audio.onRestartFailed = { failure ->
+            cancelWait()
             deactivate()
             errorMessage = ErrorText.of(failure)
         }
@@ -213,6 +316,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
         audio.pipeline.onInterruption = { began ->
             // 来电时停止当前发言；打断结束后由用户再点一次麦克风继续。
             if (began) {
+                cancelWait()
                 deactivate()
                 audio.stop()
             }
@@ -220,6 +324,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
 
         for ((side, channel) in channels) {
             channel.onStatus = { status ->
+                statuses[side] = status
                 if (status is TranslationChannel.Status.Failed) {
                     if (activeSide == side) deactivate()
                     errorMessage = ErrorText.of(status.failure)
@@ -230,20 +335,22 @@ class ConversationModel(private val app: AppModel, context: Context) {
     }
 
     private fun handle(event: TranslationChannel.Event) {
+        touch(event.tag)
         when (event) {
             is TranslationChannel.Event.Source -> update(event.tag) { it.copy(source = it.source + event.delta) }
             is TranslationChannel.Event.Translated ->
                 update(event.tag) { it.copy(translation = it.translation + event.delta) }
             is TranslationChannel.Event.Audio -> {
                 // 字幕实时显示，译音等说话人说完再播：面对面时边说边放会互相干扰。
-                if (activeSide == null) {
-                    audio.pipeline.play(event.pcm)
-                } else if (event.tag == activeTurnId) {
+                if (event.tag == activeTurnId) {
                     heldAudio.add(event.pcm)
+                } else if (activeSide == null || audio.outputIsPrivate) {
+                    audio.pipeline.play(event.pcm)
                 }
-                // 其余情况是上一轮迟到的译音，而新的一轮已经开始：丢弃。
+                // 其余情况是外放时有人跳过排队、新的一轮已经开始：上一轮迟到的译音只能丢弃。
             }
             is TranslationChannel.Event.Finished -> {
+                liveTurns -= event.tag
                 update(event.tag) { it.copy(source = it.source.trim(), translation = it.translation.trim()) }
                 // 点了麦克风却什么都没说：不留空白气泡。
                 turns = turns.filterNot { it.id == event.tag && it.source.isEmpty() && it.translation.isEmpty() }
@@ -285,7 +392,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
         app.history.add(
             SessionRecord(
                 startedAt = startedAtWallClock,
-                durationSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0,
+                durationSeconds = speakingMillis / 1000.0,
                 mode = SessionMode.CONVERSATION,
                 turns = saved,
             )
@@ -293,4 +400,13 @@ class ConversationModel(private val app: AppModel, context: Context) {
     }
 
     // endregion
+
+    private companion object {
+        /** 排队最多等这么久：译音再长也不能让人一直干等。 */
+        const val MAX_WAIT_MILLIS = 10_000L
+        const val WAIT_POLL_MILLIS = 100L
+
+        /** 连着的通道这么久没有新的原文、译文或译音，就当这一轮的译音不会再来了。 */
+        const val QUIET_MILLIS = 2_000L
+    }
 }

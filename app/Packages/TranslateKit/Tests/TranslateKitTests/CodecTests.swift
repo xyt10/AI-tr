@@ -154,6 +154,28 @@ struct TranscriptStreamTests {
         #expect(stream.fullText == "Hello world")
     }
 
+    @Test func 英文句号后面紧跟数字或缩写时不换行_跟着空格的正常句末才换行() {
+        var stream = TranscriptStream()
+        stream.append("The price went up by 3.", at: 0)
+        stream.append("5 percent according to Mr.", at: 0.1)
+        stream.append(" Smith and the U.S.", at: 0.2)
+        stream.append(" team. ", at: 0.3)
+        stream.append("Next topic", at: 0.4)
+
+        #expect(stream.lines.map(\.text) == [
+            "The price went up by 3.5 percent according to Mr. Smith and the U.S. team.", "Next topic",
+        ])
+        #expect(stream.lines[0].isFinal)
+    }
+
+    @Test func 句号后另起的话以空格开头时换行() {
+        var stream = TranscriptStream()
+        stream.append("This is the first sentence.", at: 0)
+        #expect(!stream.lines[0].isFinal)
+        stream.append(" Second one", at: 0.1)
+        #expect(stream.lines.map(\.text) == ["This is the first sentence.", "Second one"])
+    }
+
     @Test func 空增量和纯空白不产生空行() {
         var stream = TranscriptStream()
         stream.append("", at: 0)
