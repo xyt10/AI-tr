@@ -53,8 +53,15 @@ final class ConversationModel {
     @ObservationIgnored private let channels: [Side: TranslationChannel]
     /// 音频线程当前应该把录音交给哪条通道。
     @ObservationIgnored private let router = OSAllocatedUnfairLock<TranslationChannel?>(initialState: nil)
-    @ObservationIgnored private let startedAt = Date()
+    @ObservationIgnored private var startedAt = Date()
+    /// 有人在说话（录音送进翻译）的累计时长：和收听模式一样，只记真正在传译的时间。
+    @ObservationIgnored private var speakingTime: TimeInterval = 0
+    @ObservationIgnored private var speakingSince: Date?
     @ObservationIgnored private var levelDecay: Task<Void, Never>?
+    @ObservationIgnored private var recordSaved = false
+    @ObservationIgnored private var disposed = false
+    /// 登记到 `AppModel.activeSession` 的那一个，注销时按身份认出自己。
+    @ObservationIgnored private var ender: AppModel.SessionEnder?
     /// 正在进行的这一轮发言，以及说话期间先攒着的译音。
     @ObservationIgnored private var activeTurnID: UUID?
     @ObservationIgnored private var heldAudio: [Data] = []
@@ -75,6 +82,10 @@ final class ConversationModel {
         channels = [.me: channel(to: theirLanguage), .them: channel(to: myLanguage)]
         audio.playbackEnabled = app.settings.playVoice
         wire()
+
+        let ender = AppModel.SessionEnder { [weak self] in self?.dispose() }
+        self.ender = ender
+        app.activeSession = ender
     }
 
     /// 某一方看得懂的语言。
@@ -90,6 +101,7 @@ final class ConversationModel {
             phase = .microphoneDenied
             return
         }
+        startedAt = Date()
         do {
             try startAudio()
             phase = .ready
@@ -126,6 +138,7 @@ final class ConversationModel {
         turns.append(turn)
         activeSide = side
         activeTurnID = turn.id
+        speakingSince = Date()
 
         let channel = channels[side]!
         channel.start(tag: turn.id)
@@ -152,6 +165,29 @@ final class ConversationModel {
         AudioSessionManager.deactivate()
         saveRecord()
         phase = .ended
+        unregister()
+    }
+
+    /// 页面被直接撤掉、来不及走正常的结束流程时调用（例如登录失效被踢回登录页）：
+    /// 立刻断开连接，释放麦克风和音频会话，把已有的对话存进历史。
+    func dispose() {
+        guard !disposed else { return }
+        disposed = true
+        unregister()
+        guard phase != .ended else { return }
+
+        deactivate()
+        for channel in channels.values { channel.cancel() }
+        audio.shutdown()
+        AudioSessionManager.deactivate()
+        levelDecay?.cancel()
+        level = 0
+        saveRecord()
+        phase = .ended
+    }
+
+    private func unregister() {
+        if let ender, app.activeSession === ender { app.activeSession = nil }
     }
 
     // MARK: - 内部
@@ -164,6 +200,10 @@ final class ConversationModel {
         activeSide = nil
         activeTurnID = nil
         level = 0
+        if let since = speakingSince {
+            speakingTime += Date().timeIntervalSince(since)
+            speakingSince = nil
+        }
 
         // 说完了：把说话期间攒下的译音放给对方听，后续到达的部分会接着播。
         for pcm in heldAudio {
@@ -272,7 +312,9 @@ final class ConversationModel {
         }
     }
 
+    /// 正常结束和强制结束都会走到这里，只存一次。
     private func saveRecord() {
+        guard !recordSaved else { return }
         let saved = turns
             .filter { !$0.source.isEmpty || !$0.translation.isEmpty }
             .map { turn in
@@ -283,9 +325,10 @@ final class ConversationModel {
                     language: language(of: turn.speaker.other))
             }
         guard !saved.isEmpty else { return }
+        recordSaved = true
         app.history.add(SessionRecord(
             startedAt: startedAt,
-            duration: Date().timeIntervalSince(startedAt),
+            duration: speakingTime,
             mode: .conversation,
             turns: saved))
     }

@@ -84,6 +84,8 @@ final class HistoryStore {
     }
 
     func add(_ record: SessionRecord) {
+        // 已经退出登录：不能把这条记录留在内存里，让下一个登录的账号看到。
+        guard fileURL != nil else { return }
         records.insert(record, at: 0)
         if records.count > limit {
             records.removeLast(records.count - limit)
@@ -111,7 +113,8 @@ final class HistoryStore {
         guard let data = try? encoder.encode(records) else { return }
 
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // 历史里是用户的对话内容：加上文件保护，设备锁定时不可读。
+        // 历史里是用户的对话内容：加上文件保护，开机后用户第一次解锁之前不可读。
+        // 不用“锁屏时也不可读”的那一级：锁屏状态下结束的后台传译也要能写进来。
         try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }

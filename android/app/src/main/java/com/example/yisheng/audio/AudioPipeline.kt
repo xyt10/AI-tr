@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import com.example.yisheng.core.HalfRateDecimator
 import com.example.yisheng.core.Pcm16
 import com.example.yisheng.core.PcmChunker
 import java.util.concurrent.LinkedBlockingQueue
@@ -83,7 +84,14 @@ class AudioPipeline(context: Context) {
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> onInterruption?.invoke(true)
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // 永久失去焦点（例如用户去别的 App 放音乐）：系统已经把我们移出焦点栈，
+                // 之后不会再发 GAIN。必须忘掉这次申请，下次开始时重新申请，否则会在没有焦点的情况下录放音，
+                // 之后的焦点变化也收不到。
+                abandonFocus()
+                onInterruption?.invoke(true)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> onInterruption?.invoke(true)
             AudioManager.AUDIOFOCUS_GAIN -> onInterruption?.invoke(false)
         }
     }
@@ -115,6 +123,8 @@ class AudioPipeline(context: Context) {
         } catch (failure: AudioFailure) {
             stop()
             resetSystemRouting()
+            // 没能开始录放音就把焦点还回去，不要让别的 App 的声音一直被压着。
+            abandonFocus()
             throw failure
         }
         isRunning = true
@@ -133,8 +143,7 @@ class AudioPipeline(context: Context) {
     fun shutdown() {
         stop()
         manager.unregisterAudioDeviceCallback(deviceCallback)
-        focusRequest?.let(manager::abandonAudioFocusRequest)
-        focusRequest = null
+        abandonFocus()
     }
 
     // endregion
@@ -168,6 +177,11 @@ class AudioPipeline(context: Context) {
             .build()
         manager.requestAudioFocus(request)
         focusRequest = request
+    }
+
+    private fun abandonFocus() {
+        focusRequest?.let(manager::abandonAudioFocusRequest)
+        focusRequest = null
     }
 
     private fun applySystemRouting(route: AudioRoute) {
@@ -309,9 +323,10 @@ class AudioPipeline(context: Context) {
         override fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val buffer = ShortArray(rate / 50) // 20ms
-            val halved = ShortArray(buffer.size / 2)
+            val halved = ShortArray(buffer.size / 2 + 1)
             val chunker = PcmChunker()
-            val needsHalving = rate != Pcm16.SAMPLE_RATE
+            // 48kHz 录音时先低通滤波再隔一取一；滤波器带状态，整条录音共用一个。
+            val decimator = if (rate != Pcm16.SAMPLE_RATE) HalfRateDecimator() else null
 
             while (running) {
                 val read = record.read(buffer, 0, buffer.size)
@@ -322,7 +337,7 @@ class AudioPipeline(context: Context) {
                     chunker.reset()
                     continue
                 }
-                val bytes = if (needsHalving) Pcm16.bytes(halved, Pcm16.halve(buffer, read, halved))
+                val bytes = if (decimator != null) Pcm16.bytes(halved, decimator.process(buffer, read, halved))
                 else Pcm16.bytes(buffer, read)
                 for (chunk in chunker.append(bytes)) {
                     onChunk?.invoke(chunk)
@@ -347,11 +362,26 @@ class AudioPipeline(context: Context) {
         private var running = true
         private val queue = LinkedBlockingQueue<ByteArray>()
 
+        /**
+         * 每次 [flush] 加一。播放线程取出一块之后、写进系统之前要核对它：
+         * 否则刚取出还没写的那一块会在“停止播放”之后照样放出来，对话模式下还会被麦克风录进去。
+         */
+        @Volatile
+        private var generation = 0
+
         override fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             while (running) {
+                val taken = generation
                 val pcm = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                if (running) track.write(pcm, 0, pcm.size)
+                // 分成 20ms 的小段写，每段前都核对一次：被冲掉时最多多出 20ms。
+                var offset = 0
+                while (running && offset < pcm.size && taken == generation) {
+                    val length = minOf(WRITE_SLICE_BYTES, pcm.size - offset)
+                    val written = track.write(pcm, offset, length)
+                    if (written <= 0) break
+                    offset += written
+                }
             }
         }
 
@@ -360,6 +390,7 @@ class AudioPipeline(context: Context) {
         }
 
         fun flush() {
+            generation += 1
             queue.clear()
             runCatching {
                 track.pause()
@@ -376,5 +407,10 @@ class AudioPipeline(context: Context) {
             runCatching { join(500) }
             track.release()
         }
+    }
+
+    private companion object {
+        /** 20ms 的 24kHz PCM16。 */
+        const val WRITE_SLICE_BYTES = Pcm16.SAMPLE_RATE / 50 * 2
     }
 }

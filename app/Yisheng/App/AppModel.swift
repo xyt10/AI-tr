@@ -6,6 +6,13 @@ import TranslateKit
 @MainActor
 @Observable
 final class AppModel {
+    /// 包一层引用类型：注销时按对象身份认出是不是自己登记的那一个。
+    @MainActor
+    final class SessionEnder {
+        let end: @MainActor () -> Void
+        init(_ end: @escaping @MainActor () -> Void) { self.end = end }
+    }
+
     enum Phase: Equatable {
         case launching
         case signedOut
@@ -19,6 +26,11 @@ final class AppModel {
     let history: HistoryStore
     @ObservationIgnored let api: APIClient
     @ObservationIgnored let connector: TranslationConnector
+
+    /// 正在进行的传译登记的“立刻结束”函数，会话结束时自己注销。
+    /// 退出登录（包括登录失效被踢下线）时先调它：传译页面会被直接撤掉、来不及走正常的结束流程，
+    /// 但麦克风和音频会话要马上释放，已有的字幕也要在历史关闭之前存进去。
+    @ObservationIgnored var activeSession: SessionEnder?
 
     @ObservationIgnored private let defaults: UserDefaults
     private static let cachedUserKey = "cachedUser"
@@ -101,6 +113,8 @@ final class AppModel {
 
     func deleteAccount() async throws {
         try await api.deleteAccount()
+        // 先结束可能还开着的传译（它会往历史里存一条），再把历史整个删掉。
+        endActiveSession()
         history.eraseAll()
         leave()
     }
@@ -131,7 +145,14 @@ final class AppModel {
         phase = .signedIn(user)
     }
 
+    private func endActiveSession() {
+        guard let session = activeSession else { return }
+        activeSession = nil
+        session.end()
+    }
+
     private func leave() {
+        endActiveSession()
         cachedUser = nil
         usage = nil
         history.close()

@@ -12,6 +12,8 @@ import com.example.yisheng.core.TranslationError
 import com.example.yisheng.core.TranslationSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -77,9 +79,16 @@ class TranslationChannel(
         val gate = AudioGate()
         var stopRequested = false
         var session: TranslationSession? = null
+
+        /** 正在用的连接和它接通的时刻，用于直连回报时长。 */
+        var connection: TranslationConnection? = null
+        var connectedAtNanos = 0L
     }
 
     private var latest: Run? = null
+
+    /** 还在执行中的各段（收尾中的上一段和刚开始的下一段可能同时存在）。 */
+    private val active = mutableSetOf<Run>()
 
     /** 各段按顺序执行：上一段收尾完成后，下一段才开始连接。 */
     private var chain: Job? = null
@@ -118,6 +127,22 @@ class TranslationChannel(
         chain?.join()
     }
 
+    /**
+     * 页面被销毁时调用：立刻断开所有连接，不等服务端收尾。
+     *
+     * 只调 [stop] 不够：它把收尾交给 [scope] 里的协程，而调用方紧接着就会取消 [scope]，
+     * 主动断开那一步就永远执行不到，连接会一直开着（中转线路还会一直计时扣额度）。
+     */
+    fun cancel() {
+        stop()
+        target = null
+        for (run in active.toList()) {
+            run.stopRequested = true
+            run.session?.cancel()
+            reportUsage(run)
+        }
+    }
+
     /** 送入一块 PCM16 音频。可在任意线程调用。 */
     fun sendAudio(pcm: ByteArray) {
         target?.send(pcm)
@@ -133,6 +158,15 @@ class TranslationChannel(
     }
 
     private suspend fun execute(run: Run) {
+        active += run
+        try {
+            executeLoop(run)
+        } finally {
+            active -= run
+        }
+    }
+
+    private suspend fun executeLoop(run: Run) {
         var attempt = 0
         var failure: Failure? = null
 
@@ -150,10 +184,12 @@ class TranslationChannel(
                 if (run.stopRequested) finish(run)
 
                 val startedAt = System.nanoTime()
+                run.connection = connection
+                run.connectedAtNanos = startedAt
                 val closeError = pump(connection.session, run.tag)
                 run.gate.detach()
                 run.session = null
-                reportUsage(connection, startedAt)
+                reportUsage(run)
                 // 连接稳定过一阵才把重试次数清零。不这样的话，“一连上就断”的连接
                 // 会被当成每次都成功，于是每秒重连一次、永远不放弃。
                 if (System.nanoTime() - startedAt >= STABLE_AFTER_NANOS) attempt = 0
@@ -199,16 +235,22 @@ class TranslationChannel(
         return closeError
     }
 
-    /** 直连时服务器看不到音频流，需要客户端回报时长来统计每日额度。 */
-    private fun reportUsage(connection: TranslationConnection, startedAtNanos: Long) {
+    /**
+     * 直连时服务器看不到音频流，需要客户端回报时长来统计每日额度。每条连接只报一次。
+     * 用独立的作用域发出：页面关掉、[scope] 被取消之后也要报上去。
+     */
+    private fun reportUsage(run: Run) {
+        val connection = run.connection ?: return
+        run.connection = null
         val mintId = connection.mintId ?: return
-        val seconds = (System.nanoTime() - startedAtNanos) / 1e9
-        scope.launch { runCatching { api.reportUsage(mintId, seconds) } }
+        val seconds = (System.nanoTime() - run.connectedAtNanos) / 1e9
+        reporting.launch { runCatching { api.reportUsage(mintId, seconds) } }
     }
 
     // endregion
 
     companion object {
+        private val reporting = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private const val MAX_RETRIES = 4
         private const val FINISH_GRACE_MILLIS = 3_000L
         private const val STABLE_AFTER_NANOS = 10_000_000_000L

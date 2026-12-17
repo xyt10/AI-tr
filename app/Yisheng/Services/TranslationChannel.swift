@@ -53,6 +53,9 @@ final class TranslationChannel {
         let gate = AudioGate()
         var stopRequested = false
         var session: (any TranslationSession)?
+        /// 正在用的连接和它接通的时刻，用于直连回报时长。
+        var connection: TranslationConnection?
+        var connectedAt = ContinuousClock.now
 
         init(tag: UUID) {
             self.tag = tag
@@ -60,6 +63,8 @@ final class TranslationChannel {
     }
 
     private var latest: Run?
+    /// 还在执行中的各段（收尾中的上一段和刚开始的下一段可能同时存在）。
+    private var active: [Run] = []
     /// 各段按顺序执行：上一段收尾完成后，下一段才开始连接。
     private var chain: Task<Void, Never>?
     /// 音频线程当前应该把数据交给谁。
@@ -113,6 +118,17 @@ final class TranslationChannel {
         await chain?.value
     }
 
+    /// 页面被强制关闭时调用：立刻断开所有连接，不等服务端收尾。直连的时长照常回报。
+    func cancel() {
+        stop()
+        target.withLock { $0 = nil }
+        for run in active {
+            run.stopRequested = true
+            run.session?.cancel()
+            reportUsage(for: run)
+        }
+    }
+
     /// 送入一块 PCM16 音频。可在任意线程调用。
     nonisolated func sendAudio(_ pcm: Data) {
         target.withLock { $0 }?.send(pcm)
@@ -127,6 +143,9 @@ final class TranslationChannel {
     }
 
     private func execute(_ run: Run) async {
+        active.append(run)
+        defer { active.removeAll { $0 === run } }
+
         var attempt = 0
         var failure: Failure?
 
@@ -145,10 +164,12 @@ final class TranslationChannel {
                 if run.stopRequested { finish(run) }
 
                 let startedAt = ContinuousClock.now
+                run.connection = connection
+                run.connectedAt = startedAt
                 let closeError = await pump(connection.session, tag: run.tag)
                 run.gate.detach()
                 run.session = nil
-                reportUsage(for: connection, since: startedAt)
+                reportUsage(for: run)
                 if ContinuousClock.now - startedAt >= stableAfter { attempt = 0 }
 
                 guard let closeError else { break }
@@ -199,10 +220,12 @@ final class TranslationChannel {
         return nil
     }
 
-    /// 直连时服务器看不到音频流，需要客户端回报时长来统计每日额度。
-    private func reportUsage(for connection: TranslationConnection, since startedAt: ContinuousClock.Instant) {
+    /// 直连时服务器看不到音频流，需要客户端回报时长来统计每日额度。每条连接只报一次。
+    private func reportUsage(for run: Run) {
+        guard let connection = run.connection else { return }
+        run.connection = nil
         guard let mintId = connection.mintId else { return }
-        let elapsed = ContinuousClock.now - startedAt
+        let elapsed = ContinuousClock.now - run.connectedAt
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         Task { [api] in
             try? await api.reportUsage(mintId: mintId, seconds: seconds)

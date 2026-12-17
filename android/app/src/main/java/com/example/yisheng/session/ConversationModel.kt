@@ -76,9 +76,15 @@ class ConversationModel(private val app: AppModel, context: Context) {
     @Volatile
     private var router: TranslationChannel? = null
 
-    private val startedAtWallClock = System.currentTimeMillis()
-    private val startedAt = SystemClock.elapsedRealtime()
+    private var startedAtWallClock = System.currentTimeMillis()
+    /** 有人在说话（录音送进翻译）的累计时长：和收听模式一样，只记真正在传译的时间。 */
+    private var speakingMillis = 0L
+    private var speakingSince: Long? = null
     private var levelDecay: Job? = null
+    private var disposed = false
+
+    /** 登记到 [AppModel.activeSession] 的函数；用同一个对象，注销时才认得出是自己。 */
+    private val ender: () -> Unit = { dispose() }
 
     /** 正在进行的这一轮发言，以及说话期间先攒着的译音。 */
     private var activeTurnId: String? = null
@@ -88,6 +94,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
     init {
         audio.pipeline.playbackEnabled = app.settings.playVoice
         wire()
+        app.activeSession = ender
     }
 
     private fun channel(language: OutputLanguage) =
@@ -105,6 +112,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
             phase = Phase.MICROPHONE_DENIED
             return
         }
+        startedAtWallClock = System.currentTimeMillis()
         try {
             startAudio()
         } catch (failure: AudioFailure) {
@@ -140,6 +148,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
         turns = turns + turn
         activeSide = side
         activeTurnId = turn.id
+        speakingSince = SystemClock.elapsedRealtime()
 
         val channel = channels.getValue(side)
         channel.start(turn.id)
@@ -155,12 +164,22 @@ class ConversationModel(private val app: AppModel, context: Context) {
         release()
         saveRecord()
         phase = Phase.ENDED
+        unregister()
+    }
+
+    private fun unregister() {
+        if (app.activeSession === ender) app.activeSession = null
     }
 
     /** 页面被销毁而没有走正常的结束流程时调用：立刻释放麦克风，并把已有的对话存进历史。 */
     fun dispose() {
+        if (disposed) return
+        disposed = true
+        unregister()
         if (phase != Phase.ENDED) {
-            channels.values.forEach { it.stop() }
+            deactivate()
+            // 不能只 stop：收尾协程会随下面的 scope.cancel() 一起被取消，连接就断不掉了。
+            channels.values.forEach { it.cancel() }
             release()
             saveRecord()
         }
@@ -186,6 +205,8 @@ class ConversationModel(private val app: AppModel, context: Context) {
         activeSide = null
         activeTurnId = null
         level = 0f
+        speakingSince?.let { speakingMillis += SystemClock.elapsedRealtime() - it }
+        speakingSince = null
 
         // 说完了：把说话期间攒下的译音放给对方听，后续到达的部分会接着播。
         heldAudio.forEach(audio.pipeline::play)
@@ -285,7 +306,7 @@ class ConversationModel(private val app: AppModel, context: Context) {
         app.history.add(
             SessionRecord(
                 startedAt = startedAtWallClock,
-                durationSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0,
+                durationSeconds = speakingMillis / 1000.0,
                 mode = SessionMode.CONVERSATION,
                 turns = saved,
             )
