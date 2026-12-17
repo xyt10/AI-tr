@@ -47,3 +47,16 @@ describe('发信配置', () => {
     }
   });
 });
+
+describe('额度配置', () => {
+  it('负数的每日额度按 0 处理，而不是变成负的剩余时长', () => {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      JWT_SECRET: 'test-secret-test-secret-test-secret-test',
+      DAILY_MINUTES_LIMIT: '-5',
+      GLOBAL_DAILY_MINUTES_LIMIT: '-5',
+    });
+    assert.equal(config.dailyLimitSeconds, 0);
+    assert.equal(config.globalDailyLimitSeconds, 0);
+  });
+});

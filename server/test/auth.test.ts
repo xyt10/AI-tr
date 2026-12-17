@@ -72,24 +72,40 @@ describe('邮箱注册与登录', () => {
     assert.equal(bad.statusCode, 401);
   });
 
-  test('同一 IP 连续登录超过 10 次被限流', async () => {
+  test('同一账号 1 分钟内登录超过 10 次被限流，换 IP 也不行', async () => {
     let last = 0;
     for (let i = 0; i < 11; i++) {
-      last = (await post('/auth/login', { email: 'x@example.com', password: 'whatever-1' })).statusCode;
+      const response = await t.app.inject({
+        method: 'POST',
+        url: '/auth/login',
+        payload: { email: 'X@example.com ', password: 'whatever-1' },
+        remoteAddress: `198.51.100.${i + 1}`,
+      });
+      last = response.statusCode;
     }
     assert.equal(last, 429);
+  });
+
+  test('同一 IP 登录不同账号：上限放宽到 30 次，共用出口 IP 的用户不会互相挤掉', async () => {
+    const codes: number[] = [];
+    for (let i = 0; i < 31; i++) {
+      codes.push((await post('/auth/login', { email: `user${i}@example.com`, password: 'whatever-1' })).statusCode);
+    }
+    assert.ok(codes.slice(0, 30).every((code) => code === 401), codes.join(','));
+    assert.equal(codes[30], 429);
   });
 
   test('在反向代理之后，伪造 X-Forwarded-For 不能绕过限流', async () => {
     const proxied = await createTestApp({ TRUST_PROXY: 'true' });
     let last = 0;
-    for (let i = 0; i < 11; i++) {
+    for (let i = 0; i < 31; i++) {
       const response = await proxied.app.inject({
         method: 'POST',
         url: '/auth/login',
         // 左边是客户端每次伪造的地址，右边是代理追加的真实地址。
+        // 每次换一个邮箱，避开按账号的限流，只看按 IP 的那一层。
         headers: { 'x-forwarded-for': `10.9.${i}.1, 203.0.113.7` },
-        payload: { email: 'x@example.com', password: 'whatever-1' },
+        payload: { email: `x${i}@example.com`, password: 'whatever-1' },
       });
       last = response.statusCode;
     }
@@ -110,6 +126,37 @@ describe('刷新令牌', () => {
     const me = await t.app.inject({ method: 'GET', url: '/me', headers: bearer(retry.json().accessToken) });
     assert.equal(me.statusCode, 200);
     assert.equal((await post('/auth/refresh', { refreshToken: retry.json().refreshToken })).statusCode, 200);
+  });
+
+  test('宽限期内用旧令牌补发时，上一次换出来的令牌随之作废：每条链只有一个有效令牌', async () => {
+    const session = await register(t.app);
+    const lost = (await post('/auth/refresh', { refreshToken: session.refreshToken })).json().refreshToken;
+    const retry = await post('/auth/refresh', { refreshToken: session.refreshToken });
+    assert.equal(retry.statusCode, 200);
+    const again = await post('/auth/refresh', { refreshToken: session.refreshToken });
+    assert.equal(again.statusCode, 200);
+
+    // 这两次补发都没有留下第二个有效分支：后来的把前面的替换掉了。
+    const live = t.db
+      .prepare('SELECT COUNT(*) AS n FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL')
+      .get(session.user.id) as { n: number };
+    assert.equal(live.n, 1);
+    assert.notEqual(lost, again.json().refreshToken);
+  });
+
+  test('重置密码后，旧设备手里还没过期的 access token 立刻失效', async () => {
+    const session = await register(t.app, 'old@example.com');
+    // JWT 的签发时间只精确到秒：等到下一秒，确保旧令牌和重置后的新令牌不在同一秒。
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await post('/auth/forgot', { email: 'old@example.com' });
+    const code = t.mailbox.get('old@example.com')!;
+    const reset = await post('/auth/reset', { email: 'old@example.com', code, password: 'brand-new-pass' });
+    assert.equal(reset.statusCode, 200);
+
+    const stale = await t.app.inject({ method: 'GET', url: '/me', headers: bearer(session.accessToken) });
+    assert.equal(stale.statusCode, 401);
+    const fresh = await t.app.inject({ method: 'GET', url: '/me', headers: bearer(reset.json().accessToken) });
+    assert.equal(fresh.statusCode, 200);
   });
 
   test('宽限期内的旧令牌在退出登录后不再有效', async () => {

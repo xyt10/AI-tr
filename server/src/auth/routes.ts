@@ -1,5 +1,5 @@
 import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AppContext } from '../context.ts';
 import { requireUser } from '../context.ts';
@@ -66,8 +66,24 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
      VALUES (?, ?, ?, ?, ?, ?)`,
   );
 
-  // 登录类接口单独收紧限流，防止撞库和验证码爆破。
-  const strict = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
+  // 登录类接口单独收紧限流，防止撞库和验证码爆破。限流分两层：
+  // - 按 IP：上限放宽一些。手机网络常是很多人共用一个出口 IP（运营商 NAT、公司网络），
+  //   卡得太紧会让互不相干的用户互相挤掉额度。
+  // - 按账号（邮箱），只用在登录上：防止换着 IP 盯住同一个账号猜密码。
+  //   找回密码那两个接口另有按账号 24 小时的总量限制，见下面的 RESET_*。
+  const strict = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } };
+  const accountLimiter = app.createRateLimit({
+    max: 10,
+    timeWindow: '1 minute',
+    keyGenerator: (request) =>
+      `account:${String((request.body as { email?: unknown })?.email ?? '').trim().toLowerCase()}`,
+  });
+  async function limitAccount(request: FastifyRequest): Promise<void> {
+    const result = await accountLimiter(request);
+    if (!result.isAllowed && result.isExceeded) {
+      throw new HttpError(429, 'rate_limited', '操作太频繁，请稍后再试');
+    }
+  }
 
   /** 设置了邀请码时，创建新账号必须带上正确的邀请码。 */
   function requireInvite(provided: string | undefined): void {
@@ -126,6 +142,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
 
   app.post('/auth/login', strict, async (request) => {
     const body = loginBody.parse(request.body);
+    await limitAccount(request);
     const user = userByEmail.get(body.email) as UserRow | undefined;
 
     if (!user?.password_hash) {
@@ -181,17 +198,19 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
     const now = Date.now();
     db.prepare('DELETE FROM password_resets WHERE expires_at < ?').run(now - RESET_WINDOW_MS);
 
-    const recent = user ? recentResets(user.id) : null;
-    if (user && recent && recent.codes < RESET_MAX_CODES && recent.failures < RESET_MAX_FAILURES) {
+    // 被封禁的账号不发验证码：照样返回成功，不透露它是否存在、是否被封。
+    const eligible = user && user.disabled_at === null ? user : undefined;
+    const recent = eligible ? recentResets(eligible.id) : null;
+    if (eligible && recent && recent.codes < RESET_MAX_CODES && recent.failures < RESET_MAX_FAILURES) {
       const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
       // 旧验证码作废但保留记录：它们的试错次数要继续计入总量。
       db.prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(
         now,
-        user.id,
+        eligible.id,
       );
       db.prepare(
         'INSERT INTO password_resets (id, user_id, code_hash, expires_at) VALUES (?, ?, ?, ?)',
-      ).run(randomUUID(), user.id, sha256(`${user.id}:${code}`), Date.now() + RESET_TTL_MS);
+      ).run(randomUUID(), eligible.id, sha256(`${eligible.id}:${code}`), Date.now() + RESET_TTL_MS);
 
       // 不等发信完成就返回：否则“邮箱存在时慢、不存在时快”，从响应时间就能探出谁注册过。
       void ctx.mailer.sendPasswordResetCode(body.email, code).catch((error: unknown) => {
@@ -224,6 +243,10 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
     }
 
     db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(Date.now(), reset.id);
+    // 验证码对了才说明账号被封：被封的账号不许改密码（session() 也会拒绝发令牌）。
+    if (user.disabled_at !== null) {
+      throw new HttpError(403, 'account_disabled', '账号已被停用，如有疑问请联系管理员');
+    }
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
       await hashPassword(body.password),
       user.id,

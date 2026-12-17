@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS users (
   disabled_at   INTEGER,
   -- 管理员给这个用户单独设置的每日额度（秒）；为空表示沿用全局默认值
   daily_limit_seconds INTEGER,
-  is_admin      INTEGER NOT NULL DEFAULT 0
+  is_admin      INTEGER NOT NULL DEFAULT 0,
+  -- 这个时刻（毫秒）之前签发的 access token 一律不认：改密码、封禁时设置
+  tokens_valid_after INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
@@ -68,6 +70,7 @@ function migrate(db: DB): void {
     disabled_at: 'INTEGER',
     daily_limit_seconds: 'INTEGER',
     is_admin: 'INTEGER NOT NULL DEFAULT 0',
+    tokens_valid_after: 'INTEGER',
   });
 }
 

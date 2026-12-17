@@ -15,11 +15,17 @@ export function createMailer(config: Config, log: (message: string) => void = co
   }
 
   const smtpUrl = config.smtpUrl;
+  // 只建一次：nodemailer 的 transport 可以复用，没必要每封信都重新创建。
+  let transport: Promise<import('nodemailer').Transporter> | null = null;
   return {
     async sendPasswordResetCode(to, code) {
-      const { createTransport } = await import('nodemailer');
-      const transport = createTransport(smtpUrl);
-      await transport.sendMail({
+      transport ??= import('nodemailer')
+        .then(({ createTransport }) => createTransport(smtpUrl))
+        .catch((error: unknown) => {
+          transport = null; // 下次再试，而不是永远卡在这次失败上
+          throw error;
+        });
+      await (await transport).sendMail({
         from: config.mailFrom,
         to,
         subject: `译声验证码：${code}`,

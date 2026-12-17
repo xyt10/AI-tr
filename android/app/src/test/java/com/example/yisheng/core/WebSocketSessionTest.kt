@@ -95,8 +95,10 @@ class WebSocketSessionTest {
 
     @Test
     fun `握手被拒时按状态码归类`() = runBlocking {
-        suspend fun openAgainst(status: Int): TranslationError {
-            server.enqueue(MockResponse().setResponseCode(status))
+        suspend fun openAgainst(status: Int, errorCode: String? = null): TranslationError {
+            server.enqueue(MockResponse().setResponseCode(status).apply {
+                errorCode?.let { setHeader("X-Error-Code", it) }
+            })
             try {
                 session().open(timeoutMillis = 3_000)
             } catch (error: TranslationError) {
@@ -108,6 +110,10 @@ class WebSocketSessionTest {
 
         assertEquals(TranslationError.Unauthorized, openAgainst(401))
         assertEquals(TranslationError.QuotaExceeded, openAgainst(429))
+        assertEquals(TranslationError.QuotaExceeded, openAgainst(429, "quota_exceeded"))
+        // 同是 429，被限流时可以稍后重试，不能当成额度用完。
+        assertEquals(TranslationError.Rejected(429), openAgainst(429, "rate_limited"))
+        assertEquals(TranslationError.Rejected(409), openAgainst(409, "too_many_sessions"))
         assertEquals(TranslationError.Rejected(503), openAgainst(503))
     }
 

@@ -172,7 +172,11 @@ public final class WebSocketTranslationSession: TranslationSession {
         if let http = task.response as? HTTPURLResponse, http.statusCode != 101 {
             switch http.statusCode {
             case 401, 403: return .unauthorized
-            case 429: return .quotaExceeded
+            case 429:
+                // 同是 429，“额度用完”不该重试，“请求太频繁”稍后再试就好。
+                // 握手失败时读不到响应体，服务器把错误码放在响应头里说明是哪一种。
+                return http.value(forHTTPHeaderField: "X-Error-Code") == "rate_limited"
+                    ? .rejected(status: 429) : .quotaExceeded
             case 400...: return .rejected(status: http.statusCode)
             default: break
             }

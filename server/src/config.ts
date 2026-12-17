@@ -118,7 +118,7 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     appleBundleId: nonEmpty(source.APPLE_BUNDLE_ID),
     appleJwksUrl: nonEmpty(source.APPLE_JWKS_URL) ?? 'https://appleid.apple.com/auth/keys',
 
-    dailyLimitSeconds: int(source.DAILY_MINUTES_LIMIT, 60) * 60,
+    dailyLimitSeconds: Math.max(0, int(source.DAILY_MINUTES_LIMIT, 60)) * 60,
     globalDailyLimitSeconds: Math.max(0, int(source.GLOBAL_DAILY_MINUTES_LIMIT, 600)) * 60,
     inviteCode: nonEmpty(source.INVITE_CODE),
     directRoute: source.DIRECT_ROUTE === 'true',

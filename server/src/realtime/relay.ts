@@ -18,6 +18,12 @@ const APPEND_EVENT = 'session.input_audio_buffer.append';
 const ALLOWED_CLIENT_EVENTS = new Set([APPEND_EVENT, 'session.close']);
 
 const MAX_PENDING = 100;
+/**
+ * 每个用户同时最多几条中转会话。额度每 10 秒才核一次，不限并发的话，
+ * 同时开 N 条就能多用 N × 10 秒。对话模式两个方向各一条，再给断线重连时
+ * 服务器还没察觉旧连接已断的那一小会儿留一条余量。
+ */
+export const MAX_RELAYS_PER_USER = 3;
 const ACCOUNTING_INTERVAL_MS = 10_000;
 
 /** 音频是 24kHz 单声道 16 位 PCM：每秒 48000 字节。 */
@@ -31,6 +37,7 @@ const AUDIO_BURST_SECONDS = 20;
 /** 应用层关闭码（4000-4999 为私有区间） */
 export const CLOSE_QUOTA = 4008;
 export const CLOSE_UPSTREAM = 4502;
+export const CLOSE_TOO_MANY = 4009;
 
 interface RelayRequest extends FastifyRequest {
   relay?: { userId: string; language: OutputLanguage };
@@ -62,12 +69,23 @@ export function registerRelayRoute(app: FastifyInstance, ctx: AppContext): void 
         }
         const exhausted = usage.exhausted(userId);
         if (exhausted) throw quotaError(exhausted);
+        if ((relays.counts().get(userId) ?? 0) >= MAX_RELAYS_PER_USER) {
+          // 不用 429：App 把握手 429 当成额度用完，不再重试；这里过一会儿旧连接断开后就能连上。
+          throw new HttpError(409, 'too_many_sessions', '同时进行的传译太多，请稍后再试');
+        }
         request.relay = { userId, language: lang };
       },
     },
     (client, request: RelayRequest) => {
       const { userId, language } = request.relay!;
       const log = request.log;
+
+      // 握手前已经查过一次，但并发的几次握手可能同时通过：真正登记之前再查一遍。
+      // 用普通关闭码而不发 error 事件，App 会把它当作断线，稍后重连。
+      if ((relays.counts().get(userId) ?? 0) >= MAX_RELAYS_PER_USER) {
+        client.close(CLOSE_TOO_MANY, 'too many sessions');
+        return;
+      }
 
       const upstream = new WebSocket(translationWsUrl(config), {
         headers: {

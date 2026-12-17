@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket, { WebSocketServer } from 'ws';
 import { extractClientSecret } from '../src/realtime/clientSecret.ts';
+import { MAX_RELAYS_PER_USER } from '../src/realtime/relay.ts';
 import { bearer, createTestApp, register } from './helpers.ts';
 import type { Session, TestApp } from './helpers.ts';
 
@@ -316,6 +317,45 @@ describe('中转（relay 路线）', () => {
     burnQuota(session.user.id);
     assert.equal(await rejectedStatus(connect('zh').socket), 429);
     assert.equal(fake.wsHeaders.length, 0);
+  });
+
+  async function rejection(socket: WebSocket): Promise<{ status: number; code: string | undefined }> {
+    const [, response] = (await once(socket, 'unexpected-response')) as [
+      unknown,
+      { statusCode: number; headers: IncomingHttpHeaders },
+    ];
+    socket.on('error', () => {});
+    socket.terminate();
+    return { status: response.statusCode, code: response.headers['x-error-code'] as string | undefined };
+  }
+
+  test('握手被拒时响应头带上错误码，App 能区分“额度用完”和“请求太频繁”', async () => {
+    burnQuota(session.user.id);
+    assert.deepEqual(await rejection(connect('zh').socket), { status: 429, code: 'quota_exceeded' });
+
+    await t.close();
+    await boot();
+    // 全局限流每分钟 120 次：把额度先耗光，再看握手拿到的是哪个错误码。
+    for (let i = 0; i < 120; i++) await t.app.inject({ method: 'GET', url: '/health' });
+    assert.deepEqual(await rejection(connect('zh').socket), { status: 429, code: 'rate_limited' });
+  });
+
+  test('同一账号同时进行的中转会话有上限，超出的在握手阶段被拒（409，可稍后重试）', async () => {
+    const open: WebSocket[] = [];
+    for (let i = 0; i < MAX_RELAYS_PER_USER; i++) {
+      const { socket } = connect();
+      await once(socket, 'open');
+      open.push(socket);
+    }
+    await until(() => fake.openSockets() === MAX_RELAYS_PER_USER, '上游都已连接');
+    assert.deepEqual(await rejection(connect().socket), { status: 409, code: 'too_many_sessions' });
+
+    // 断开一条之后就能再连。
+    open.pop()!.close();
+    await until(() => t.app.server.listening && fake.openSockets() < MAX_RELAYS_PER_USER, '旧会话结束');
+    const { socket } = connect();
+    await once(socket, 'open');
+    for (const s of [...open, socket]) s.close();
   });
 
   test('会话时长计入当日用量', async () => {

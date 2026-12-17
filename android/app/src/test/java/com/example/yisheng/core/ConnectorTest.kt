@@ -149,4 +149,16 @@ class ConnectorTest {
         }
         assertEquals(listOf(Route.DIRECT), routes)
     }
+
+    @Test
+    fun `指定直连时 OpenAI 拒绝短期令牌，不当成登录失效`() = runBlocking {
+        directError = TranslationError.Unauthorized
+        try {
+            connector().connect(OutputLanguage.CHINESE, RoutePreference.DIRECT)
+            fail("应当抛出错误")
+        } catch (error: TranslationError) {
+            assertEquals(TranslationError.Rejected(401), error)
+        }
+        assertEquals(listOf(Route.DIRECT), routes)
+    }
 }

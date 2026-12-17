@@ -49,7 +49,13 @@ class TranslationConnector(
         val session = makeSession(
             TranslationEndpoint(grant.url, grant.clientSecret, Route.DIRECT, grant.sessionJson)
         )
-        session.open(openTimeoutMillis)
+        try {
+            session.open(openTimeoutMillis)
+        } catch (_: TranslationError.Unauthorized) {
+            // 直连时的 401 来自 OpenAI（短期令牌不被接受），不是用户的登录失效：
+            // 不能让上层当成“请重新登录”，按一次普通的握手被拒处理（可以重试、可以回落中转）。
+            throw TranslationError.Rejected(401)
+        }
         return TranslationConnection(session, Route.DIRECT, grant.mintId)
     }
 
@@ -70,7 +76,7 @@ class TranslationConnector(
          */
         fun shouldFallBack(error: Throwable): Boolean = when (error) {
             is TranslationError.Timeout, is TranslationError.Unreachable, is TranslationError.Rejected -> true
-            // 直连时的 401 来自 OpenAI（短期令牌不被接受），不是用户登录失效。
+            // connectDirect 已把 OpenAI 的 401 换成 Rejected；这里留着兜底。
             is TranslationError.Unauthorized -> true
             is TranslationError -> false
             // 502：服务器自己也连不上 OpenAI。direct_disabled：服务器没有开放直连。
