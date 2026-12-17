@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import com.example.yisheng.core.HalfRateDecimator
 import com.example.yisheng.core.Pcm16
 import com.example.yisheng.core.PcmChunker
@@ -160,6 +161,9 @@ class AudioPipeline(context: Context) {
     fun stopPlayback() {
         player?.flush()
     }
+
+    /** 译音是否还在播放（含系统缓冲的延迟）。对话模式据此决定什么时候开麦。 */
+    val isPlaying: Boolean get() = player?.isPlaying == true
 
     // endregion
 
@@ -385,11 +389,20 @@ class AudioPipeline(context: Context) {
             }
         }
 
+        /** 已排队的译音预计播完的时刻（elapsedRealtime 毫秒）。 */
+        @Volatile
+        private var endsAt = 0L
+
+        val isPlaying: Boolean get() = endsAt + PLAYBACK_LATENCY_MS > SystemClock.elapsedRealtime()
+
         fun enqueue(pcm: ByteArray) {
+            val now = SystemClock.elapsedRealtime()
+            endsAt = maxOf(endsAt, now) + pcm.size / 2 * 1000L / Pcm16.SAMPLE_RATE
             queue.offer(pcm)
         }
 
         fun flush() {
+            endsAt = 0L
             generation += 1
             queue.clear()
             runCatching {
@@ -412,5 +425,8 @@ class AudioPipeline(context: Context) {
     private companion object {
         /** 20ms 的 24kHz PCM16。 */
         const val WRITE_SLICE_BYTES = Pcm16.SAMPLE_RATE / 50 * 2
+
+        /** 写进系统之后到真正放完还要多久：AudioTrack 的缓冲约半秒，再留一点余量。 */
+        const val PLAYBACK_LATENCY_MS = 600L
     }
 }

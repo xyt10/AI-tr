@@ -43,7 +43,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -73,6 +75,12 @@ fun ConversationScreen(app: AppModel, onClose: () -> Unit) {
     RequestMicrophone(model::start)
     KeepScreenOn()
     DisposableEffect(Unit) { onDispose { model.dispose() } }
+
+    // 开麦时轻振一下：排队开麦是自动开始的，说话人要靠它知道可以说了（提示音会被录进去，不用）。
+    val haptics = LocalHapticFeedback.current
+    LaunchedEffect(model.activeSide) {
+        if (model.activeSide != null) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
 
     fun end() {
         app.scope.launch {
@@ -194,7 +202,12 @@ private fun Pane(model: ConversationModel, side: ConversationModel.Side, modifie
         }
 
         // 提示语用这一方自己的语言显示，对面的人不需要懂 App 的界面语言。
-        val prompt = if (active) language.listening else language.tapToSpeak
+        val waiting = model.pendingSide == side
+        val prompt = when {
+            active -> language.listening
+            waiting -> language.waitingForVoice
+            else -> language.tapToSpeak
+        }
         Box(
             Modifier
                 .padding(top = 6.dp)
@@ -210,6 +223,10 @@ private fun Pane(model: ConversationModel, side: ConversationModel.Side, modifie
                 VoiceOrb(level = model.level, active = true, size = 112.dp)
             } else {
                 Box(Modifier.size(74.dp).background(colors.surface, CircleShape).border(1.dp, colors.hairline, CircleShape))
+                if (waiting) {
+                    // 排队中：转圈表示译音播完就会自动开麦。
+                    CircularProgressIndicator(Modifier.size(86.dp), strokeWidth = 3.dp, color = colors.brand)
+                }
             }
             Icon(
                 if (active) Icons.Rounded.Stop else Icons.Rounded.Mic,
@@ -219,7 +236,13 @@ private fun Pane(model: ConversationModel, side: ConversationModel.Side, modifie
             )
         }
         Spacer(Modifier.height(8.dp))
-        Text(prompt, style = Type.footnoteMedium, color = colors.textSecondary)
+        Text(
+            prompt,
+            style = Type.footnoteMedium,
+            color = colors.textSecondary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = Spacing.page),
+        )
         Spacer(Modifier.height(14.dp))
     }
 }

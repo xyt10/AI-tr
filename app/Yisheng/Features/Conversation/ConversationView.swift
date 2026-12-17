@@ -187,6 +187,11 @@ private struct ConversationPane: View {
                             .fill(Theme.surface)
                             .overlay { Circle().strokeBorder(Theme.hairline) }
                             .frame(width: 74, height: 74)
+                        if isWaiting {
+                            // 排队中：转圈表示译音播完就会自动开麦。
+                            WaitingRing()
+                                .frame(width: 86, height: 86)
+                        }
                     }
                     Image(systemName: isActive ? "stop.fill" : "mic.fill")
                         .font(.system(size: 24, weight: .semibold))
@@ -196,14 +201,38 @@ private struct ConversationPane: View {
                 .frame(height: 112)
 
                 // 提示语用这一方自己的语言显示，对面的人不需要懂 App 的界面语言。
-                Text(isActive ? language.listening : language.tapToSpeak)
+                Text(prompt)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
         }
         .buttonStyle(.plain)
         .disabled(model.phase != .ready)
-        .accessibilityLabel(Text(isActive ? language.listening : language.tapToSpeak))
+        .accessibilityLabel(Text(prompt))
         .animation(.smooth(duration: 0.25), value: isActive)
+        .animation(.smooth(duration: 0.25), value: isWaiting)
+    }
+
+    private var isWaiting: Bool { model.pendingSide == side }
+
+    private var prompt: String {
+        if isActive { return language.listening }
+        if isWaiting { return language.waitingForVoice }
+        return language.tapToSpeak
+    }
+}
+
+/// 排队开麦时绕着麦克风按钮转的一段弧。
+private struct WaitingRing: View {
+    @State private var spinning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.28)
+            .stroke(Theme.brand, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(.linear(duration: 1).repeatForever(autoreverses: false), value: spinning)
+            .onAppear { spinning = true }
     }
 }

@@ -119,4 +119,23 @@ extension OutputLanguage {
         case .vietnamese: "Đang nghe…"
         }
     }
+
+    /// 排队开麦时的提示：等上一段译音播完就开始录音，再点一次不等。
+    var waitingForVoice: String {
+        switch self {
+        case .chinese: "译音播完就开始 · 点击不等"
+        case .english: "Starts after the translation · tap to skip"
+        case .japanese: "訳の再生が終わると開始・タップですぐ話す"
+        case .korean: "번역 재생 후 시작 · 탭하면 바로 말하기"
+        case .spanish: "Empieza tras la traducción · toca para no esperar"
+        case .portuguese: "Começa após a tradução · toque para não esperar"
+        case .french: "Commence après la traduction · touchez pour ne pas attendre"
+        case .german: "Startet nach der Übersetzung · tippen, um nicht zu warten"
+        case .russian: "Начнётся после перевода · нажмите, чтобы не ждать"
+        case .italian: "Inizia dopo la traduzione · tocca per non aspettare"
+        case .hindi: "अनुवाद के बाद शुरू होगा · तुरंत बोलने के लिए टैप करें"
+        case .indonesian: "Mulai setelah terjemahan · ketuk agar tak menunggu"
+        case .vietnamese: "Bắt đầu sau bản dịch · chạm để nói ngay"
+        }
+    }
 }
